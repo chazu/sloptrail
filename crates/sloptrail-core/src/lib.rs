@@ -4,6 +4,8 @@ pub mod query;
 pub mod indexer;
 pub mod languages;
 pub mod highlight;
+pub mod preview;
+pub mod excludes;
 
 use std::path::{Path, PathBuf};
 

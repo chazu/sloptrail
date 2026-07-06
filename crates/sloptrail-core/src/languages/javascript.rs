@@ -69,4 +69,8 @@ const REFERENCE_QUERY: &str = r#"
 ; New expressions
 (new_expression
   constructor: (identifier) @call)
+
+; Class inheritance: `class Dog extends Animal`
+(class_declaration
+  (class_heritage (identifier) @inherits))
 "#;

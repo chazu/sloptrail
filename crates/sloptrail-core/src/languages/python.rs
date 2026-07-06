@@ -50,4 +50,13 @@ const REFERENCE_QUERY: &str = r#"
 (call
   function: (subscript
     value: (identifier) @call))
+
+; Base classes: `class X(Base)`
+(class_definition
+  superclasses: (argument_list
+    (identifier) @inherits))
+
+; Type annotations on params, returns, and variables (annotation-only positions)
+(type
+  (identifier) @type_ref)
 "#;

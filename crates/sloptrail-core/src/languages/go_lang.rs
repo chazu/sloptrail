@@ -55,4 +55,9 @@ const REFERENCE_QUERY: &str = r#"
 ; Qualified calls (pkg.Func())
 (call_expression
   function: (selector_expression) @call)
+
+; Type references: named types in fields, params, returns, var decls, etc.
+; (Go has structural typing, so there is no explicit implements/inherits.)
+; Self-edges (a type's own declaration) are dropped during resolution.
+(type_identifier) @type_ref
 "#;

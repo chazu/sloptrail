@@ -77,4 +77,23 @@ const REFERENCE_QUERY: &str = r#"
 ; Macro invocations
 (macro_invocation
   macro: (identifier) @call)
+
+; Trait implementations: `impl Trait for Type` — the trait being implemented
+(impl_item
+  trait: (type_identifier) @implements)
+(impl_item
+  trait: (generic_type
+    type: (type_identifier) @implements))
+(impl_item
+  trait: (scoped_type_identifier
+    name: (type_identifier) @implements))
+
+; Supertrait bounds: `trait Foo: Bar`
+(trait_item
+  bounds: (trait_bounds
+    (type_identifier) @inherits))
+
+; Type references: any named type used in signatures, fields, generics, etc.
+; Self-edges (a type's own definition) are dropped during resolution.
+(type_identifier) @type_ref
 "#;

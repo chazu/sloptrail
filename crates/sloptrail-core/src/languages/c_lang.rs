@@ -50,4 +50,8 @@ const REFERENCE_QUERY: &str = r#"
 (call_expression
   function: (field_expression
     field: (field_identifier) @method_call))
+
+; Type references: named types in fields, params, returns, casts, etc.
+; Self-edges (a type's own definition) are dropped during resolution.
+(type_identifier) @type_ref
 "#;

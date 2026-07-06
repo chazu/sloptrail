@@ -6,6 +6,7 @@ pub mod go_lang;
 pub mod ruby;
 pub mod c_lang;
 pub mod cpp;
+pub mod zig;
 
 use streaming_iterator::StreamingIterator;
 
@@ -24,6 +25,29 @@ pub struct LanguageConfig {
 pub struct ExtractionResult {
     pub symbols: Vec<ExtractedSymbol>,
     pub references: Vec<Reference>,
+}
+
+/// Specificity of a symbol kind, used to resolve (line, name) collisions between
+/// overlapping definition patterns: the more-specific kind wins. Methods outrank
+/// plain functions; type/callable definitions outrank const/var/field/import.
+fn kind_rank(kind: SymbolKind) -> u8 {
+    match kind {
+        SymbolKind::Method => 7,
+        SymbolKind::Struct
+        | SymbolKind::Enum
+        | SymbolKind::Trait
+        | SymbolKind::Class
+        | SymbolKind::Interface
+        | SymbolKind::Impl
+        | SymbolKind::TypeAlias
+        | SymbolKind::Macro
+        | SymbolKind::Module => 6,
+        SymbolKind::Function => 5,
+        SymbolKind::Field => 4,
+        SymbolKind::Constant => 3,
+        SymbolKind::Variable => 2,
+        SymbolKind::Import => 1,
+    }
 }
 
 impl LanguageConfig {
@@ -59,9 +83,13 @@ impl LanguageConfig {
         let def_idx = query.capture_index_for_name("definition");
         let parent_idx = query.capture_index_for_name("parent_name");
 
-        let mut symbols = Vec::new();
-        // Track (line, name) to deduplicate overlapping patterns (e.g. impl method + standalone fn)
-        let mut seen: std::collections::HashSet<(u32, String)> = std::collections::HashSet::new();
+        let mut symbols: Vec<ExtractedSymbol> = Vec::new();
+        // Deduplicate symbols matched by overlapping patterns at the same (line, name)
+        // — e.g. a Rust impl method also matching the standalone-fn pattern, or a Zig
+        // `const Foo = struct {}` matching both the struct and const patterns. Map the
+        // key to the symbol's index so a more-specific kind can replace a generic one
+        // regardless of tree-sitter's match order (which is by start byte, not pattern).
+        let mut seen: std::collections::HashMap<(u32, String), usize> = std::collections::HashMap::new();
 
         // Collect match data before processing to avoid borrow issues
         let mut match_data: Vec<(Option<tree_sitter::Node>, Option<tree_sitter::Node>, Option<tree_sitter::Node>, Option<tree_sitter::Node>, usize)> = Vec::new();
@@ -107,14 +135,8 @@ impl LanguageConfig {
 
             let line = span_node.start_position().row as u32 + 1;
 
-            // Deduplicate: if we already have a symbol at this (line, name), skip.
-            // The first match wins (impl methods come before standalone fns in Rust queries).
-            if !seen.insert((line, name.clone())) {
-                continue;
-            }
-
-            symbols.push(ExtractedSymbol {
-                name,
+            let sym = ExtractedSymbol {
+                name: name.clone(),
                 qualified,
                 kind,
                 file: file.to_string(),
@@ -124,7 +146,21 @@ impl LanguageConfig {
                 end_col: span_node.end_position().column as u32,
                 language: self.name.to_string(),
                 parent_name,
-            });
+            };
+
+            // On a (line, name) collision, keep the more-specific kind (higher rank);
+            // ties keep the first seen.
+            match seen.get(&(line, name.clone())) {
+                Some(&idx) => {
+                    if kind_rank(sym.kind) > kind_rank(symbols[idx].kind) {
+                        symbols[idx] = sym;
+                    }
+                }
+                None => {
+                    seen.insert((line, name), symbols.len());
+                    symbols.push(sym);
+                }
+            }
         }
 
         symbols
@@ -142,9 +178,9 @@ impl LanguageConfig {
         let mut cursor = tree_sitter::QueryCursor::new();
         let mut matches = cursor.matches(&query, tree.root_node(), source);
 
-        let call_idx = query.capture_index_for_name("call");
-        let method_call_idx = query.capture_index_for_name("method_call");
-        let ref_idx = query.capture_index_for_name("ref");
+        // Adding an edge kind is a query-only change: name a capture after the
+        // relationship (e.g. @implements) and it maps to the matching EdgeKind here.
+        let capture_names = query.capture_names();
 
         // Collect node data first to avoid borrow issues
         struct RefData { name_range: std::ops::Range<usize>, row: u32, col: u32, kind: EdgeKind, is_method_call: bool }
@@ -155,38 +191,24 @@ impl LanguageConfig {
                 Some(m) => m,
                 None => break,
             };
-            if let Some(idx) = call_idx {
-                for cap in m.captures.iter().filter(|c| c.index == idx) {
-                    ref_data.push(RefData {
-                        name_range: cap.node.byte_range(),
-                        row: cap.node.start_position().row as u32 + 1,
-                        col: cap.node.start_position().column as u32,
-                        kind: EdgeKind::Calls,
-                        is_method_call: false,
-                    });
-                }
-            }
-            if let Some(idx) = method_call_idx {
-                for cap in m.captures.iter().filter(|c| c.index == idx) {
-                    ref_data.push(RefData {
-                        name_range: cap.node.byte_range(),
-                        row: cap.node.start_position().row as u32 + 1,
-                        col: cap.node.start_position().column as u32,
-                        kind: EdgeKind::Calls,
-                        is_method_call: true,
-                    });
-                }
-            }
-            if let Some(idx) = ref_idx {
-                for cap in m.captures.iter().filter(|c| c.index == idx) {
-                    ref_data.push(RefData {
-                        name_range: cap.node.byte_range(),
-                        row: cap.node.start_position().row as u32 + 1,
-                        col: cap.node.start_position().column as u32,
-                        kind: EdgeKind::References,
-                        is_method_call: false,
-                    });
-                }
+            for cap in m.captures.iter() {
+                let cap_name = capture_names.get(cap.index as usize).copied().unwrap_or("");
+                let (kind, is_method_call) = match cap_name {
+                    "call" => (EdgeKind::Calls, false),
+                    "method_call" => (EdgeKind::Calls, true),
+                    "ref" => (EdgeKind::References, false),
+                    "type_ref" => (EdgeKind::TypeRef, false),
+                    "inherits" => (EdgeKind::Inherits, false),
+                    "implements" => (EdgeKind::Implements, false),
+                    _ => continue,
+                };
+                ref_data.push(RefData {
+                    name_range: cap.node.byte_range(),
+                    row: cap.node.start_position().row as u32 + 1,
+                    col: cap.node.start_position().column as u32,
+                    kind,
+                    is_method_call,
+                });
             }
         }
 
@@ -233,6 +255,7 @@ impl LanguageConfig {
                     "ruby" => self.ruby_pattern_kind(pattern_index),
                     "c" => self.c_pattern_kind(pattern_index),
                     "cpp" => self.cpp_pattern_kind(pattern_index),
+                    "zig" => self.zig_pattern_kind(pattern_index),
                     _ => SymbolKind::Function,
                 }
             }
@@ -334,6 +357,22 @@ impl LanguageConfig {
         }
     }
 
+    fn zig_pattern_kind(&self, pattern_index: usize) -> SymbolKind {
+        match pattern_index {
+            0 => SymbolKind::Method,     // method in a container type
+            1 => SymbolKind::Function,   // standalone function
+            2 => SymbolKind::Struct,     // struct
+            3 => SymbolKind::Enum,       // enum
+            4 => SymbolKind::Struct,     // union (no dedicated Union kind)
+            5 => SymbolKind::Enum,       // error set
+            6 => SymbolKind::Struct,     // opaque
+            7 => SymbolKind::Constant,   // const
+            8 => SymbolKind::Variable,   // var
+            9 => SymbolKind::Function,   // test
+            _ => SymbolKind::Function,
+        }
+    }
+
     fn cpp_pattern_kind(&self, pattern_index: usize) -> SymbolKind {
         match pattern_index {
             0 => SymbolKind::Function,    // function definition
@@ -363,6 +402,7 @@ pub fn language_for_extension(ext: &str) -> Option<LanguageConfig> {
         "rb" => Some(ruby::config()),
         "c" | "h" => Some(c_lang::config()),
         "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(cpp::config()),
+        "zig" => Some(zig::config()),
         _ => None,
     }
 }

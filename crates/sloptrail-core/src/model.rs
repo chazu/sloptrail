@@ -104,6 +104,27 @@ impl EdgeKind {
             _ => None,
         }
     }
+
+    /// Human phrase for this relationship in a given direction, used as a graph
+    /// section header. `incoming` = the edge points *at* the focused symbol.
+    pub fn relationship(&self, incoming: bool) -> &'static str {
+        match (self, incoming) {
+            (Self::Calls, true) => "called by",
+            (Self::Calls, false) => "calls",
+            (Self::Implements, true) => "implemented by",
+            (Self::Implements, false) => "implements",
+            (Self::Inherits, true) => "inherited by",
+            (Self::Inherits, false) => "inherits",
+            (Self::TypeRef, true) => "type referenced by",
+            (Self::TypeRef, false) => "references types",
+            (Self::References, true) => "referenced by",
+            (Self::References, false) => "references",
+            (Self::Imports, true) => "imported by",
+            (Self::Imports, false) => "imports",
+            (Self::Contains, true) => "contained by",
+            (Self::Contains, false) => "contains",
+        }
+    }
 }
 
 impl std::fmt::Display for EdgeKind {
@@ -157,12 +178,46 @@ pub struct CallEdge {
     pub edge: Edge,
 }
 
-/// Neighborhood of a symbol in the call graph.
+/// Neighborhood of a symbol across all edge kinds.
+/// `incoming` edges point at the center (the CallEdge symbol is the source);
+/// `outgoing` edges leave the center (the CallEdge symbol is the target).
+/// Each edge's `kind` names the relationship (calls, implements, type_ref, ...).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphNeighborhood {
     pub center: Symbol,
-    pub callers: Vec<CallEdge>,
-    pub callees: Vec<CallEdge>,
+    pub incoming: Vec<CallEdge>,
+    pub outgoing: Vec<CallEdge>,
+}
+
+/// A labelled count, used for grouped "insights" breakdowns.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Count {
+    pub label: String,
+    pub count: u32,
+}
+
+/// A symbol plus how many edges point at it (fan-in).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RefCount {
+    pub id: i64,
+    pub qualified: String,
+    pub file: String,
+    pub line: u32,
+    pub kind: String,
+    pub count: u32,
+}
+
+/// High-level "code insights" over the whole index.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Stats {
+    pub symbols: u32,
+    pub edges: u32,
+    pub files: u32,
+    pub symbols_by_kind: Vec<Count>,
+    pub edges_by_kind: Vec<Count>,
+    pub languages: Vec<Count>,
+    pub top_referenced: Vec<RefCount>,
+    pub top_files: Vec<Count>,
 }
 
 /// A symbol extracted during indexing, before DB insertion.

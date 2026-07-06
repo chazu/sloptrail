@@ -88,4 +88,18 @@ const REFERENCE_QUERY: &str = r#"
 (call_expression
   function: (member_expression
     object: (identifier) @ref))
+
+; Class inheritance: `class X extends Y`
+(class_heritage
+  (extends_clause
+    value: (identifier) @inherits))
+
+; Class implements: `class X implements Z`
+(class_heritage
+  (implements_clause
+    (type_identifier) @implements))
+
+; Type references: named types in annotations, generics, extends, etc.
+; Self-edges (a type's own declaration) are dropped during resolution.
+(type_identifier) @type_ref
 "#;

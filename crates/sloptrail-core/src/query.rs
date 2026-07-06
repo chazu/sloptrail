@@ -5,21 +5,53 @@ use crate::model::*;
 
 pub struct QueryEngine {
     db: Database,
+    excluded_files: usize,
 }
 
 impl QueryEngine {
     pub fn open(db_path: &str) -> Result<Self> {
         let db = Database::open_readonly(db_path)?;
-        Ok(Self { db })
+        // Apply .sloptrailignore (next to the db) to the browse/insights surfaces.
+        let index_dir = std::path::Path::new(db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let files = db.list_file_paths().unwrap_or_default();
+        let excluded = crate::excludes::load_excludes(index_dir, &files);
+        let excluded_files = excluded.len();
+        if excluded_files > 0 {
+            db.set_excluded_files(&excluded)?;
+        }
+        Ok(Self { db, excluded_files })
     }
 
     pub fn from_db(db: Database) -> Self {
-        Self { db }
+        Self { db, excluded_files: 0 }
+    }
+
+    /// How many indexed files are hidden from browse/insights via `.sloptrailignore`.
+    pub fn excluded_count(&self) -> usize {
+        self.excluded_files
     }
 
     /// Fuzzy search for symbols by name.
     pub fn find(&self, query: &str, kind: Option<&str>, limit: u32) -> Result<Vec<Symbol>> {
         self.db.find_symbols_fts(query, kind, limit)
+    }
+
+    /// List symbols for browsing when there's no search query.
+    pub fn list(&self, limit: u32) -> Result<Vec<Symbol>> {
+        self.db.list_symbols(limit)
+    }
+
+    /// High-level index statistics, with `top_n` rows for the "top" breakdowns.
+    pub fn stats(&self, top_n: u32) -> Result<Stats> {
+        self.db.stats(top_n)
+    }
+
+    /// Fetch a symbol by its id (e.g. to resolve a stats row into a navigable symbol).
+    pub fn get(&self, id: i64) -> Result<Option<Symbol>> {
+        self.db.get_symbol(id)
     }
 
     /// Resolve a symbol query string to a single symbol.
@@ -44,17 +76,11 @@ impl QueryEngine {
         Ok(symbols.into_iter().next().unwrap())
     }
 
-    /// Get all references to a symbol.
-    pub fn refs(&self, query: &str) -> Result<Vec<(Symbol, Edge)>> {
+    /// Get all references to a symbol (incoming edges of every kind), optionally
+    /// filtered to a single edge kind. Each result is (source symbol, edge).
+    pub fn refs(&self, query: &str, kind: Option<EdgeKind>) -> Result<Vec<(Symbol, Edge)>> {
         let symbol = self.resolve_symbol(query)?;
-        let edges = self.db.get_references(symbol.id)?;
-        let mut results = Vec::new();
-        for edge in edges {
-            if let Some(source) = self.db.get_symbol(edge.source_id)? {
-                results.push((source, edge));
-            }
-        }
-        Ok(results)
+        self.db.get_edges_to(symbol.id, kind)
     }
 
     /// Get all callers of a symbol.
@@ -83,53 +109,47 @@ impl QueryEngine {
         self.db.get_file_deps()
     }
 
-    /// Get call graph neighborhood of a symbol.
+    /// Get the graph neighborhood of a symbol across all edge kinds.
+    /// At depth 1 this is every direct edge (calls, implements, type_ref, ...).
+    /// Deeper traversal follows call edges only, so the call graph expands without
+    /// type-reference edges causing a blowup.
     pub fn context(&self, query: &str, depth: u32) -> Result<GraphNeighborhood> {
         let center = self.resolve_symbol(query)?;
-        let callers = self.collect_callers(center.id, depth)?;
-        let callees = self.collect_callees(center.id, depth)?;
+        let incoming = self.collect_edges(center.id, depth, Direction::Incoming, false)?;
+        let outgoing = self.collect_edges(center.id, depth, Direction::Outgoing, false)?;
         Ok(GraphNeighborhood {
             center,
-            callers,
-            callees,
+            incoming,
+            outgoing,
         })
     }
 
-    fn collect_callers(&self, symbol_id: i64, depth: u32) -> Result<Vec<CallEdge>> {
+    /// Collect edges in one direction. The first hop (`calls_only == false`) returns
+    /// every edge kind; deeper hops set `calls_only` so only the call graph expands.
+    fn collect_edges(&self, symbol_id: i64, depth: u32, dir: Direction, calls_only: bool) -> Result<Vec<CallEdge>> {
         if depth == 0 {
             return Ok(Vec::new());
         }
-        let direct = self.db.get_callers(symbol_id)?;
+        let filter = if calls_only { Some(EdgeKind::Calls) } else { None };
+        let direct = match dir {
+            Direction::Incoming => self.db.get_edges_to(symbol_id, filter)?,
+            Direction::Outgoing => self.db.get_edges_from(symbol_id, filter)?,
+        };
         let mut results = Vec::new();
         for (sym, edge) in direct {
             let id = sym.id;
-            results.push(CallEdge {
-                symbol: sym,
-                edge,
-            });
-            if depth > 1 {
-                results.extend(self.collect_callers(id, depth - 1)?);
+            let is_call = edge.kind == EdgeKind::Calls;
+            results.push(CallEdge { symbol: sym, edge });
+            if depth > 1 && is_call {
+                results.extend(self.collect_edges(id, depth - 1, dir, true)?);
             }
         }
         Ok(results)
     }
+}
 
-    fn collect_callees(&self, symbol_id: i64, depth: u32) -> Result<Vec<CallEdge>> {
-        if depth == 0 {
-            return Ok(Vec::new());
-        }
-        let direct = self.db.get_callees(symbol_id)?;
-        let mut results = Vec::new();
-        for (sym, edge) in direct {
-            let id = sym.id;
-            results.push(CallEdge {
-                symbol: sym,
-                edge,
-            });
-            if depth > 1 {
-                results.extend(self.collect_callees(id, depth - 1)?);
-            }
-        }
-        Ok(results)
-    }
+#[derive(Clone, Copy)]
+enum Direction {
+    Incoming,
+    Outgoing,
 }

@@ -72,7 +72,9 @@ impl Database {
         let conn = Connection::open(path).context("failed to open database")?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")
             .context("failed to set pragmas")?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        db.ensure_excluded_table()?;
+        Ok(db)
     }
 
     pub fn open_readonly(path: &str) -> Result<Self> {
@@ -81,7 +83,31 @@ impl Database {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .context("failed to open database")?;
-        Ok(Self { conn })
+        let db = Self { conn };
+        // Temp tables live in the always-writable temp database, so this works even
+        // on a read-only main connection.
+        db.ensure_excluded_table()?;
+        Ok(db)
+    }
+
+    /// A per-connection temp table of paths hidden from browse/insights surfaces.
+    /// Empty by default, so exclusion clauses are no-ops until `set_excluded_files`.
+    fn ensure_excluded_table(&self) -> Result<()> {
+        self.conn
+            .execute_batch("CREATE TEMP TABLE IF NOT EXISTS excluded (path TEXT PRIMARY KEY NOT NULL)")
+            .context("failed to create excluded temp table")?;
+        Ok(())
+    }
+
+    /// Replace the set of excluded (hidden) file paths for this connection.
+    /// Affects only `list_symbols` and `stats`; never search or drill-down.
+    pub fn set_excluded_files(&self, paths: &[String]) -> Result<()> {
+        self.conn.execute_batch("DELETE FROM excluded")?;
+        let mut stmt = self.conn.prepare("INSERT OR IGNORE INTO excluded (path) VALUES (?1)")?;
+        for p in paths {
+            stmt.execute(params![p])?;
+        }
+        Ok(())
     }
 
     pub fn initialize(&self) -> Result<()> {
@@ -103,6 +129,14 @@ impl Database {
             })
             .optional()
             .context("failed to query file hash")
+    }
+
+    pub fn list_file_paths(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM files")?;
+        let paths = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(paths)
     }
 
     pub fn upsert_file(&self, path: &str, language: &str, mtime: i64, hash: &str) -> Result<()> {
@@ -213,6 +247,23 @@ impl Database {
         Ok(results)
     }
 
+    /// List symbols for browsing (no search query), skipping noisy kinds
+    /// (imports, local variables), ordered by file then line.
+    pub fn list_symbols(&self, limit: u32) -> Result<Vec<Symbol>> {
+        let sql = format!(
+            "SELECT {} FROM symbols
+             WHERE kind NOT IN ('import', 'variable')
+               AND file NOT IN (SELECT path FROM excluded)
+             ORDER BY file, line LIMIT ?1",
+            Self::SYMBOL_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let results = stmt
+            .query_map(params![limit], Self::row_to_symbol)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(results)
+    }
+
     pub fn find_symbol_by_name(&self, name: &str) -> Result<Vec<Symbol>> {
         let sql = format!(
             "SELECT {} FROM symbols WHERE name = ?1 OR qualified = ?1 OR qualified LIKE ?2",
@@ -262,6 +313,75 @@ impl Database {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(results)
+    }
+
+    fn row_to_symbol_edge(row: &rusqlite::Row) -> rusqlite::Result<(Symbol, Edge)> {
+        let sym = Symbol {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            qualified: row.get(2)?,
+            kind: SymbolKind::from_str(row.get::<_, String>(3)?.as_str()).unwrap_or(SymbolKind::Function),
+            file: row.get(4)?,
+            line: row.get(5)?,
+            col: row.get(6)?,
+            end_line: row.get(7)?,
+            end_col: row.get(8)?,
+            language: row.get(9)?,
+            parent_id: row.get(10)?,
+        };
+        let edge = Edge {
+            id: row.get(11)?,
+            source_id: row.get(12)?,
+            target_id: row.get(13)?,
+            kind: EdgeKind::from_str(row.get::<_, String>(14)?.as_str()).unwrap_or(EdgeKind::References),
+            file: row.get(15)?,
+            line: row.get(16)?,
+        };
+        Ok((sym, edge))
+    }
+
+    const EDGE_JOIN_COLS: &str = "s.id, s.name, s.qualified, s.kind, s.file, s.line, s.col, s.end_line, s.end_col, s.language, s.parent_id, e.id, e.source_id, e.target_id, e.kind, e.file, e.line";
+
+    /// Edges pointing *at* `target_id` (incoming); the joined symbol is the edge source.
+    /// Optionally filtered to a single edge kind. Covers all kinds, not just calls.
+    pub fn get_edges_to(&self, target_id: i64, kind: Option<EdgeKind>) -> Result<Vec<(Symbol, Edge)>> {
+        let base = format!(
+            "SELECT {} FROM edges e JOIN symbols s ON e.source_id = s.id WHERE e.target_id = ?1",
+            Self::EDGE_JOIN_COLS
+        );
+        self.query_edges(&base, target_id, kind)
+    }
+
+    /// Edges originating *from* `source_id` (outgoing); the joined symbol is the edge target.
+    /// Optionally filtered to a single edge kind. Covers all kinds, not just calls.
+    pub fn get_edges_from(&self, source_id: i64, kind: Option<EdgeKind>) -> Result<Vec<(Symbol, Edge)>> {
+        let base = format!(
+            "SELECT {} FROM edges e JOIN symbols s ON e.target_id = s.id WHERE e.source_id = ?1",
+            Self::EDGE_JOIN_COLS
+        );
+        self.query_edges(&base, source_id, kind)
+    }
+
+    fn query_edges(&self, base: &str, id: i64, kind: Option<EdgeKind>) -> Result<Vec<(Symbol, Edge)>> {
+        let results = match kind {
+            Some(k) => {
+                let sql = format!("{} AND e.kind = ?2 ORDER BY e.kind, s.qualified", base);
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params![id, k.as_str()], Self::row_to_symbol_edge)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            }
+            None => {
+                let sql = format!("{} ORDER BY e.kind, s.qualified", base);
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt
+                    .query_map(params![id], Self::row_to_symbol_edge)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            }
+        };
         Ok(results)
     }
 
@@ -349,6 +469,70 @@ impl Database {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(results)
+    }
+
+    /// Compute high-level index statistics ("code insights").
+    pub fn stats(&self, top_n: u32) -> Result<Stats> {
+        let scalar = |sql: &str| -> Result<u32> {
+            Ok(self.conn.query_row(sql, [], |r| r.get(0))?)
+        };
+        let counts = |sql: &str| -> Result<Vec<Count>> {
+            let mut stmt = self.conn.prepare(sql)?;
+            let rows = stmt
+                .query_map([], |r| Ok(Count { label: r.get(0)?, count: r.get(1)? }))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        };
+
+        // `excluded` (empty unless a .sloptrailignore is loaded) hides vendored/generated
+        // paths from these aggregate insights; drill-down queries never consult it.
+        const NOT_EX: &str = "file NOT IN (SELECT path FROM excluded)";
+        let symbols = scalar(&format!("SELECT COUNT(*) FROM symbols WHERE {NOT_EX}"))?;
+        let edges = scalar(&format!("SELECT COUNT(*) FROM edges WHERE {NOT_EX}"))?;
+        let files = scalar(&format!("SELECT COUNT(*) FROM files WHERE path NOT IN (SELECT path FROM excluded)"))?;
+        let symbols_by_kind = counts(&format!(
+            "SELECT kind, COUNT(*) c FROM symbols WHERE {NOT_EX} GROUP BY kind ORDER BY c DESC"
+        ))?;
+        let edges_by_kind = counts(&format!(
+            "SELECT kind, COUNT(*) c FROM edges WHERE {NOT_EX} GROUP BY kind ORDER BY c DESC"
+        ))?;
+        let languages = counts(&format!(
+            "SELECT language, COUNT(*) c FROM symbols WHERE {NOT_EX} GROUP BY language ORDER BY c DESC"
+        ))?;
+        let top_files = counts(&format!(
+            "SELECT file, COUNT(*) c FROM symbols WHERE {NOT_EX} GROUP BY file ORDER BY c DESC LIMIT {top_n}"
+        ))?;
+
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT s.id, s.qualified, s.file, s.line, s.kind, t.c
+             FROM (SELECT target_id, COUNT(*) c FROM edges WHERE {NOT_EX} GROUP BY target_id ORDER BY c DESC LIMIT {top_n}) t
+             JOIN symbols s ON s.id = t.target_id
+             WHERE s.file NOT IN (SELECT path FROM excluded)
+             ORDER BY t.c DESC",
+        ))?;
+        let top_referenced = stmt
+            .query_map([], |r| {
+                Ok(RefCount {
+                    id: r.get(0)?,
+                    qualified: r.get(1)?,
+                    file: r.get(2)?,
+                    line: r.get(3)?,
+                    kind: r.get(4)?,
+                    count: r.get(5)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        Ok(Stats {
+            symbols,
+            edges,
+            files,
+            symbols_by_kind,
+            edges_by_kind,
+            languages,
+            top_referenced,
+            top_files,
+        })
     }
 
     /// Resolve a reference name to the best matching symbol ID.

@@ -1,2 +1,4 @@
 /target
 .sloptrail.db
+.sloptrail.db-shm
+.sloptrail.db-wal

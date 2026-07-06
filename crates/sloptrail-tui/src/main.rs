@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
 
@@ -27,6 +27,7 @@ enum Panel {
     Search,
     Graph,
     Code,
+    Insights,
 }
 
 impl Panel {
@@ -34,9 +35,33 @@ impl Panel {
         match self {
             Panel::Search => Panel::Graph,
             Panel::Graph => Panel::Code,
-            Panel::Code => Panel::Search,
+            Panel::Code => Panel::Insights,
+            Panel::Insights => Panel::Search,
         }
     }
+
+    fn prev(self) -> Self {
+        match self {
+            Panel::Search => Panel::Insights,
+            Panel::Graph => Panel::Search,
+            Panel::Code => Panel::Graph,
+            Panel::Insights => Panel::Code,
+        }
+    }
+}
+
+/// A row in the insights launchpad: a section header or a jump target
+/// (a top-referenced symbol, or a top file).
+enum InsightRow {
+    Header(String),
+    Symbol { id: i64, label: String, loc: String, count: u32, max: u32 },
+    File { path: String, count: u32, max: u32 },
+}
+
+/// A row in the graph panel: either a relationship header or a navigable entry.
+enum GraphRow {
+    Header(String),
+    Entry { symbol: Symbol, file: String, line: u32 },
 }
 
 struct App {
@@ -46,16 +71,20 @@ struct App {
     search_results: Vec<Symbol>,
     search_list_state: ListState,
     selected_symbol: Option<Symbol>,
-    callers: Vec<(Symbol, Edge)>,
-    callees: Vec<(Symbol, Edge)>,
+    graph_rows: Vec<GraphRow>,
     graph_list_state: ListState,
     code_lines: Vec<String>,
     code_highlights: Vec<Vec<HighlightSpan>>,
     code_scroll: u16,
     code_highlight_line: Option<u32>,
+    code_cursor: u32,
+    current_file: Option<String>,
     status: String,
     should_quit: bool,
     history: Vec<Symbol>,
+    show_preview: bool,
+    insights_rows: Vec<InsightRow>,
+    insights_list_state: ListState,
 }
 
 impl App {
@@ -67,29 +96,63 @@ impl App {
             search_results: Vec::new(),
             search_list_state: ListState::default(),
             selected_symbol: None,
-            callers: Vec::new(),
-            callees: Vec::new(),
+            graph_rows: Vec::new(),
             graph_list_state: ListState::default(),
             code_lines: Vec::new(),
             code_highlights: Vec::new(),
             code_scroll: 0,
             code_highlight_line: None,
+            code_cursor: 1,
+            current_file: None,
             status: String::from("ready"),
             should_quit: false,
             history: Vec::new(),
+            show_preview: false,
+            insights_rows: Vec::new(),
+            insights_list_state: ListState::default(),
+        }
+    }
+
+    /// The symbol currently under focus, depending on the active panel:
+    /// the highlighted search result, the highlighted graph entry, or the
+    /// symbol being viewed in the code panel.
+    fn focused_symbol(&self) -> Option<Symbol> {
+        match self.active_panel {
+            Panel::Search => self
+                .search_list_state
+                .selected()
+                .and_then(|i| self.search_results.get(i))
+                .cloned(),
+            Panel::Graph => self.graph_list_state.selected().and_then(|i| match self.graph_rows.get(i) {
+                Some(GraphRow::Entry { symbol, .. }) => Some(symbol.clone()),
+                _ => None,
+            }),
+            Panel::Code => self.selected_symbol.clone(),
+            Panel::Insights => match self.insights_list_state.selected().and_then(|i| self.insights_rows.get(i)) {
+                Some(InsightRow::Symbol { id, .. }) => self.engine.get(*id).ok().flatten(),
+                _ => None,
+            },
         }
     }
 
     fn do_search(&mut self) {
-        if self.search_input.is_empty() {
-            self.search_results.clear();
-            return;
-        }
-        match self.engine.find(&self.search_input, None, 50) {
+        // With no query, show a browsable list of symbols so the panel is never empty.
+        let result = if self.search_input.is_empty() {
+            self.engine.list(500)
+        } else {
+            self.engine.find(&self.search_input, None, 50)
+        };
+        match result {
             Ok(results) => {
                 self.search_results = results;
                 self.search_list_state.select(if self.search_results.is_empty() { None } else { Some(0) });
-                self.status = format!("{} results", self.search_results.len());
+                self.status = if self.search_input.is_empty() {
+                    let ex = self.engine.excluded_count();
+                    let suffix = if ex > 0 { format!(" · {} hidden", ex) } else { String::new() };
+                    format!("{} symbols (type to filter){}", self.search_results.len(), suffix)
+                } else {
+                    format!("{} results", self.search_results.len())
+                };
             }
             Err(e) => {
                 self.status = format!("search error: {}", e);
@@ -98,27 +161,47 @@ impl App {
     }
 
     fn select_symbol(&mut self, sym: Symbol) {
-        // Load callers/callees
-        let query = &sym.qualified;
-        self.callers = self.engine.callers(query).unwrap_or_default();
-        self.callees = self.engine.callees(query).unwrap_or_default();
-        self.graph_list_state.select(if self.callers.is_empty() && self.callees.is_empty() {
-            None
-        } else {
-            Some(0)
-        });
+        // Load the full relationship neighborhood (all edge kinds, both directions).
+        self.graph_rows.clear();
+        let mut entry_count = 0;
+        if let Ok(neigh) = self.engine.context(&sym.qualified, 1) {
+            entry_count += self.append_graph_group(&neigh.incoming, true);
+            entry_count += self.append_graph_group(&neigh.outgoing, false);
+        }
+        // Select the first navigable entry (skip the leading header, if any).
+        let first_entry = self
+            .graph_rows
+            .iter()
+            .position(|r| matches!(r, GraphRow::Entry { .. }));
+        self.graph_list_state.select(first_entry);
 
         // Load source file
         self.load_file(&sym.file, sym.line);
 
-        self.status = format!(
-            "callers: {} | callees: {} | {}:{}",
-            self.callers.len(),
-            self.callees.len(),
-            sym.file,
-            sym.line
-        );
+        self.status = format!("{} relations | {}:{}", entry_count, sym.file, sym.line);
         self.selected_symbol = Some(sym);
+    }
+
+    /// Append grouped `[relationship]` header rows and their entries. Edges arrive
+    /// pre-sorted by kind, so a header is emitted whenever the kind changes.
+    /// Returns the number of navigable entries added.
+    fn append_graph_group(&mut self, edges: &[CallEdge], incoming: bool) -> usize {
+        let mut last_kind: Option<EdgeKind> = None;
+        let mut count = 0;
+        for ce in edges {
+            if last_kind != Some(ce.edge.kind) {
+                self.graph_rows
+                    .push(GraphRow::Header(format!("[{}]", ce.edge.kind.relationship(incoming))));
+                last_kind = Some(ce.edge.kind);
+            }
+            self.graph_rows.push(GraphRow::Entry {
+                symbol: ce.symbol.clone(),
+                file: ce.edge.file.clone(),
+                line: ce.edge.line,
+            });
+            count += 1;
+        }
+        count
     }
 
     fn load_file(&mut self, file: &str, highlight_line: u32) {
@@ -137,68 +220,200 @@ impl App {
             }
         };
         self.code_highlight_line = Some(highlight_line);
+        self.code_cursor = highlight_line.max(1);
         self.code_scroll = highlight_line.saturating_sub(5) as u16;
+        self.current_file = Some(file.to_string());
     }
 
-    fn graph_items(&self) -> Vec<(String, bool)> {
-        let mut items = Vec::new();
-        if !self.callers.is_empty() {
-            items.push(("[callers]".to_string(), false));
-            for (sym, edge) in &self.callers {
-                items.push((format!("  {} {}:{}", sym.qualified, edge.file, edge.line), true));
+    /// Move the code-panel cursor by `delta` lines, keeping the scroll roughly centered.
+    fn move_code_cursor(&mut self, delta: i32) {
+        let max = self.code_lines.len() as i32;
+        if max == 0 {
+            return;
+        }
+        let next = (self.code_cursor as i32 + delta).clamp(1, max);
+        self.code_cursor = next as u32;
+        // Keep the cursor comfortably within the scrolled viewport.
+        self.code_scroll = self.code_cursor.saturating_sub(5) as u16;
+    }
+
+    /// Jump the graph focus to the innermost symbol whose span contains the code cursor.
+    fn jump_to_symbol_at_cursor(&mut self) {
+        let file = match &self.current_file {
+            Some(f) => f.clone(),
+            None => return,
+        };
+        let cursor = self.code_cursor;
+        let symbols = self.engine.tree(&file).unwrap_or_default();
+        // Innermost = smallest line span containing the cursor.
+        let target = symbols
+            .into_iter()
+            .filter(|s| cursor >= s.line && cursor <= s.end_line)
+            .min_by_key(|s| s.end_line - s.line);
+        if let Some(sym) = target {
+            if self.selected_symbol.as_ref().map(|c| c.id) != Some(sym.id) {
+                if let Some(current) = &self.selected_symbol {
+                    self.history.push(current.clone());
+                }
+                self.select_symbol(sym);
             }
         }
-        if !self.callees.is_empty() {
-            items.push(("[callees]".to_string(), false));
-            for (sym, edge) in &self.callees {
-                items.push((format!("  {} {}:{}", sym.qualified, edge.file, edge.line), true));
+    }
+
+    /// Move the graph selection by `delta`, landing only on navigable entries
+    /// (headers are skipped). Wraps at the ends.
+    fn move_graph_selection(&mut self, delta: isize) {
+        let n = self.graph_rows.len();
+        if n == 0 {
+            return;
+        }
+        let entry_at = |i: usize| matches!(self.graph_rows.get(i), Some(GraphRow::Entry { .. }));
+        let start = self.graph_list_state.selected().unwrap_or(0) as isize;
+        for step in 1..=(n as isize) {
+            let idx = (start + delta * step).rem_euclid(n as isize) as usize;
+            if entry_at(idx) {
+                self.graph_list_state.select(Some(idx));
+                return;
             }
         }
-        items
     }
 
     fn navigate_to_graph_selection(&mut self) {
-        let items = self.graph_items();
-        if let Some(selected) = self.graph_list_state.selected() {
-            if selected < items.len() && items[selected].1 {
-                // Count which caller/callee this corresponds to
-                let mut caller_idx = 0;
-                let mut callee_idx = 0;
-                let mut in_callees = false;
-                for (i, (text, selectable)) in items.iter().enumerate() {
-                    if text == "[callees]" {
-                        in_callees = true;
-                        continue;
-                    }
-                    if !selectable {
-                        continue;
-                    }
-                    if i == selected {
-                        let sym = if in_callees {
-                            &self.callees[callee_idx].0
-                        } else {
-                            &self.callers[caller_idx].0
-                        };
-                        if let Some(current) = &self.selected_symbol {
-                            self.history.push(current.clone());
-                        }
-                        let sym = sym.clone();
-                        self.select_symbol(sym);
-                        return;
-                    }
-                    if in_callees {
-                        callee_idx += 1;
-                    } else {
-                        caller_idx += 1;
-                    }
-                }
+        let selected = match self.graph_list_state.selected() {
+            Some(s) => s,
+            None => return,
+        };
+        if let Some(GraphRow::Entry { symbol, .. }) = self.graph_rows.get(selected) {
+            let sym = symbol.clone();
+            if let Some(current) = &self.selected_symbol {
+                self.history.push(current.clone());
             }
+            self.select_symbol(sym);
         }
     }
 
     fn go_back(&mut self) {
         if let Some(sym) = self.history.pop() {
             self.select_symbol(sym);
+        }
+    }
+
+    /// Hook run whenever the active panel changes; refreshes the insights snapshot
+    /// so it reflects the index each time you tab into it.
+    fn on_enter_panel(&mut self) {
+        if self.active_panel == Panel::Insights {
+            self.load_insights();
+        }
+    }
+
+    /// (Re)compute the insights launchpad: most-referenced symbols + top files.
+    fn load_insights(&mut self) {
+        self.insights_rows.clear();
+        let stats = match self.engine.stats(25) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = format!("stats error: {}", e);
+                return;
+            }
+        };
+
+        if !stats.top_referenced.is_empty() {
+            let max = stats.top_referenced.iter().map(|r| r.count).max().unwrap_or(1).max(1);
+            self.insights_rows.push(InsightRow::Header("[most referenced]".into()));
+            for r in &stats.top_referenced {
+                self.insights_rows.push(InsightRow::Symbol {
+                    id: r.id,
+                    label: r.qualified.clone(),
+                    loc: format!("{}:{}", r.file, r.line),
+                    count: r.count,
+                    max,
+                });
+            }
+        }
+        if !stats.top_files.is_empty() {
+            let max = stats.top_files.iter().map(|c| c.count).max().unwrap_or(1).max(1);
+            self.insights_rows.push(InsightRow::Header("[top files]".into()));
+            for c in &stats.top_files {
+                self.insights_rows.push(InsightRow::File {
+                    path: c.label.clone(),
+                    count: c.count,
+                    max,
+                });
+            }
+        }
+
+        let first_entry = self
+            .insights_rows
+            .iter()
+            .position(|r| !matches!(r, InsightRow::Header(_)));
+        self.insights_list_state.select(first_entry);
+        let ex = self.engine.excluded_count();
+        let suffix = if ex > 0 { format!(" · {} hidden", ex) } else { String::new() };
+        self.status = format!(
+            "{} symbols · {} edges · {} files{} — Enter to jump",
+            stats.symbols, stats.edges, stats.files, suffix
+        );
+    }
+
+    /// Move the insights selection by `delta`, skipping headers, wrapping at ends.
+    fn move_insights_selection(&mut self, delta: isize) {
+        let n = self.insights_rows.len();
+        if n == 0 {
+            return;
+        }
+        let is_entry = |i: usize| !matches!(self.insights_rows.get(i), Some(InsightRow::Header(_)) | None);
+        let start = self.insights_list_state.selected().unwrap_or(0) as isize;
+        for step in 1..=(n as isize) {
+            let idx = (start + delta * step).rem_euclid(n as isize) as usize;
+            if is_entry(idx) {
+                self.insights_list_state.select(Some(idx));
+                return;
+            }
+        }
+    }
+
+    /// Jump from the selected insights row into the navigator (Graph panel).
+    fn navigate_to_insights_selection(&mut self) {
+        let selected = match self.insights_list_state.selected() {
+            Some(s) => s,
+            None => return,
+        };
+        // Resolve the row to a concrete symbol, then reuse the normal navigation path.
+        let sym = match self.insights_rows.get(selected) {
+            Some(InsightRow::Symbol { id, .. }) => self.engine.get(*id).ok().flatten(),
+            Some(InsightRow::File { path, .. }) => {
+                // Jump to the first symbol defined in that file.
+                self.engine.tree(path).ok().and_then(|mut v| {
+                    v.sort_by_key(|s| s.line);
+                    v.into_iter().next()
+                })
+            }
+            _ => None,
+        };
+        if let Some(sym) = sym {
+            if let Some(current) = &self.selected_symbol {
+                self.history.push(current.clone());
+            }
+            self.select_symbol(sym);
+            self.active_panel = Panel::Graph;
+        }
+    }
+
+    /// Breadcrumb of the last few visited symbols ending at the current one,
+    /// e.g. "greet › resolve_symbol › find". Empty when nothing is selected.
+    fn breadcrumb(&self) -> String {
+        let current = match &self.selected_symbol {
+            Some(s) => s,
+            None => return String::new(),
+        };
+        let mut names: Vec<&str> = self.history.iter().map(|s| s.name.as_str()).collect();
+        names.push(current.name.as_str());
+        // Keep the trail short; show the most recent hops.
+        let start = names.len().saturating_sub(4);
+        if start > 0 {
+            format!("… › {}", names[start..].join(" › "))
+        } else {
+            names.join(" › ")
         }
     }
 }
@@ -215,6 +430,8 @@ fn main() -> Result<()> {
 
     let engine = QueryEngine::open(db_path.to_str().unwrap_or(DEFAULT_DB))?;
     let mut app = App::new(engine);
+    // Populate the browse list so the search panel shows symbols before any typing.
+    app.do_search();
 
     // Setup terminal
     enable_raw_mode()?;
@@ -244,20 +461,45 @@ fn main() -> Result<()> {
                 break;
             }
 
+            // Preview popup toggle — Ctrl-P so it works even while typing a search.
+            if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                app.show_preview = !app.show_preview;
+                continue;
+            }
+            // Esc closes the popup first, before any panel-specific Esc handling.
+            if app.show_preview && key.code == KeyCode::Esc {
+                app.show_preview = false;
+                continue;
+            }
+
             match key.code {
                 KeyCode::Tab => {
                     app.active_panel = app.active_panel.next();
+                    app.on_enter_panel();
+                }
+                KeyCode::BackTab => {
+                    app.active_panel = app.active_panel.prev();
+                    app.on_enter_panel();
                 }
                 KeyCode::Char('/') if app.active_panel != Panel::Search => {
                     app.active_panel = Panel::Search;
                 }
                 KeyCode::Backspace if app.active_panel != Panel::Search => {
-                    app.go_back();
+                    // Insights is a browse surface, not part of the nav history.
+                    if app.active_panel == Panel::Insights {
+                        app.active_panel = Panel::Search;
+                    } else if app.history.is_empty() {
+                        // Step back through history; once exhausted, return to search.
+                        app.active_panel = Panel::Search;
+                    } else {
+                        app.go_back();
+                    }
                 }
                 _ => match app.active_panel {
                     Panel::Search => handle_search_key(&mut app, key.code),
                     Panel::Graph => handle_graph_key(&mut app, key.code),
                     Panel::Code => handle_code_key(&mut app, key.code),
+                    Panel::Insights => handle_insights_key(&mut app, key.code),
                 },
             }
         }
@@ -310,55 +552,37 @@ fn handle_search_key(app: &mut App, key: KeyCode) {
         }
         KeyCode::Esc => {
             app.search_input.clear();
-            app.search_results.clear();
+            app.do_search();
         }
         _ => {}
     }
 }
 
 fn handle_graph_key(app: &mut App, key: KeyCode) {
-    let items = app.graph_items();
-    let len = items.len();
     match key {
-        KeyCode::Down | KeyCode::Char('j') => {
-            if len > 0 {
-                let i = app.graph_list_state.selected().map(|i| (i + 1) % len).unwrap_or(0);
-                app.graph_list_state.select(Some(i));
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            if len > 0 {
-                let i = app
-                    .graph_list_state
-                    .selected()
-                    .map(|i| if i == 0 { len - 1 } else { i - 1 })
-                    .unwrap_or(0);
-                app.graph_list_state.select(Some(i));
-            }
-        }
-        KeyCode::Enter => {
-            app.navigate_to_graph_selection();
-        }
+        KeyCode::Down | KeyCode::Char('j') => app.move_graph_selection(1),
+        KeyCode::Up | KeyCode::Char('k') => app.move_graph_selection(-1),
+        KeyCode::Enter => app.navigate_to_graph_selection(),
         _ => {}
     }
 }
 
 fn handle_code_key(app: &mut App, key: KeyCode) {
     match key {
-        KeyCode::Down | KeyCode::Char('j') => {
-            if (app.code_scroll as usize) < app.code_lines.len().saturating_sub(1) {
-                app.code_scroll += 1;
-            }
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.code_scroll = app.code_scroll.saturating_sub(1);
-        }
-        KeyCode::PageDown => {
-            app.code_scroll = app.code_scroll.saturating_add(20);
-        }
-        KeyCode::PageUp => {
-            app.code_scroll = app.code_scroll.saturating_sub(20);
-        }
+        KeyCode::Down | KeyCode::Char('j') => app.move_code_cursor(1),
+        KeyCode::Up | KeyCode::Char('k') => app.move_code_cursor(-1),
+        KeyCode::PageDown => app.move_code_cursor(20),
+        KeyCode::PageUp => app.move_code_cursor(-20),
+        KeyCode::Enter => app.jump_to_symbol_at_cursor(),
+        _ => {}
+    }
+}
+
+fn handle_insights_key(app: &mut App, key: KeyCode) {
+    match key {
+        KeyCode::Down | KeyCode::Char('j') => app.move_insights_selection(1),
+        KeyCode::Up | KeyCode::Char('k') => app.move_insights_selection(-1),
+        KeyCode::Enter => app.navigate_to_insights_selection(),
         _ => {}
     }
 }
@@ -373,30 +597,114 @@ fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    // Header
-    let header = Line::from(vec![
+    // Header: app name + breadcrumb of the navigation history.
+    let mut header_spans = vec![
         Span::styled("sloptrail", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
-        Span::raw("  [/] search  [Tab] cycle  [q] quit  [Backspace] back"),
+        Span::raw("  "),
+    ];
+    let breadcrumb = app.breadcrumb();
+    if breadcrumb.is_empty() {
+        header_spans.push(Span::styled(
+            "[/] search  [Tab] cycle  [q] quit",
+            Style::default().fg(Color::DarkGray),
+        ));
+    } else {
+        header_spans.push(Span::styled(breadcrumb, Style::default().fg(Color::Green)));
+    }
+    f.render_widget(Paragraph::new(Line::from(header_spans)), chunks[0]);
+
+    // Main area: the Insights launchpad takes the whole width; otherwise 3 columns.
+    if app.active_panel == Panel::Insights {
+        draw_insights(f, app, chunks[1]);
+    } else {
+        let main_chunks = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(25),
+                Constraint::Percentage(35),
+                Constraint::Percentage(40),
+            ])
+            .split(chunks[1]);
+
+        draw_search_panel(f, app, main_chunks[0]);
+        draw_graph_panel(f, app, main_chunks[1]);
+        draw_code_panel(f, app, main_chunks[2]);
+    }
+
+    // Status bar: message + context-sensitive key hints for the active panel.
+    let hints = match app.active_panel {
+        Panel::Search => "[↑↓] pick  [Enter] open  [Esc] clear",
+        Panel::Graph => "[j/k] move  [Enter] follow  [Backspace] back",
+        Panel::Code => "[j/k] cursor  [Enter] jump to symbol  [Tab] panels",
+        Panel::Insights => "[j/k] move  [Enter] jump  [Backspace] search",
+    };
+    let status = Line::from(vec![
+        Span::styled(&app.status, Style::default().fg(Color::Gray)),
+        Span::raw("   "),
+        Span::styled(hints, Style::default().fg(Color::DarkGray)),
+        Span::styled("  [^P] preview", Style::default().fg(Color::DarkGray)),
     ]);
-    f.render_widget(Paragraph::new(header), chunks[0]);
-
-    // Main panels
-    let main_chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(35),
-            Constraint::Percentage(40),
-        ])
-        .split(chunks[1]);
-
-    draw_search_panel(f, app, main_chunks[0]);
-    draw_graph_panel(f, app, main_chunks[1]);
-    draw_code_panel(f, app, main_chunks[2]);
-
-    // Status bar
-    let status = Line::from(Span::styled(&app.status, Style::default().fg(Color::DarkGray)));
     f.render_widget(Paragraph::new(status), chunks[2]);
+
+    // Preview popup renders on top of everything.
+    if app.show_preview {
+        draw_preview_popup(f, app, chunks[1]);
+    }
+}
+
+/// A centered rectangle `pct_x`% × up to `max_h` rows within `area`.
+fn centered_rect(area: Rect, pct_x: u16, height: u16) -> Rect {
+    let w = area.width.saturating_mul(pct_x) / 100;
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let h = height.min(area.height);
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect { x, y, width: w, height: h }
+}
+
+fn draw_preview_popup(f: &mut Frame, app: &App, area: Rect) {
+    let sym = match app.focused_symbol() {
+        Some(s) => s,
+        None => return,
+    };
+
+    let mut lines: Vec<Line> = Vec::new();
+    match std::fs::read_to_string(&sym.file) {
+        Ok(content) => {
+            let preview = sloptrail_core::preview::extract_preview(&content, &sym);
+            for d in &preview.doc {
+                lines.push(Line::from(Span::styled(
+                    d.clone(),
+                    Style::default().fg(Color::DarkGray).add_modifier(Modifier::ITALIC),
+                )));
+            }
+            for s in &preview.signature {
+                lines.push(Line::from(Span::styled(
+                    s.clone(),
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                )));
+            }
+        }
+        Err(_) => lines.push(Line::from(Span::styled(
+            format!("(could not read {})", sym.file),
+            Style::default().fg(Color::Red),
+        ))),
+    }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::raw("(no preview)")));
+    }
+
+    let title = format!(" {} {}  {}:{} ", sym.kind, sym.qualified, sym.file, sym.line);
+    let height = (lines.len() as u16) + 2; // + borders
+    let rect = centered_rect(area, 70, height.min(area.height.saturating_sub(2)).max(3));
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(title);
+    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
+
+    f.render_widget(Clear, rect);
+    f.render_widget(para, rect);
 }
 
 fn draw_search_panel(f: &mut Frame, app: &mut App, area: Rect) {
@@ -447,15 +755,19 @@ fn draw_graph_panel(f: &mut Frame, app: &mut App, area: Rect) {
         None => "GRAPH".to_string(),
     };
 
-    let graph_items = app.graph_items();
-    let items: Vec<ListItem> = graph_items
+    let items: Vec<ListItem> = app
+        .graph_rows
         .iter()
-        .map(|(text, selectable)| {
-            if *selectable {
-                ListItem::new(Span::raw(text.as_str()))
-            } else {
-                ListItem::new(Span::styled(text.as_str(), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)))
-            }
+        .map(|row| match row {
+            GraphRow::Header(text) => ListItem::new(Span::styled(
+                text.as_str(),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )),
+            GraphRow::Entry { symbol, file, line } => ListItem::new(Line::from(vec![
+                Span::styled(format!("  {:>9} ", symbol.kind), Style::default().fg(Color::DarkGray)),
+                Span::raw(symbol.qualified.clone()),
+                Span::styled(format!("  {}:{}", file, line), Style::default().fg(Color::DarkGray)),
+            ])),
         })
         .collect();
 
@@ -464,6 +776,59 @@ fn draw_graph_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_style(Style::default().bg(Color::DarkGray));
 
     f.render_stateful_widget(list, area, &mut app.graph_list_state);
+}
+
+/// A fixed-width proportional bar: `width` cells, filled with █ and padded with ░.
+fn bar_cells(value: u32, max: u32, width: usize) -> String {
+    let filled = ((value as f64 / max.max(1) as f64) * width as f64).round() as usize;
+    let filled = filled.clamp(if value > 0 { 1 } else { 0 }, width);
+    let mut s = "█".repeat(filled);
+    s.push_str(&"░".repeat(width - filled));
+    s
+}
+
+fn draw_insights(f: &mut Frame, app: &mut App, area: Rect) {
+    let mut items: Vec<ListItem> = app
+        .insights_rows
+        .iter()
+        .map(|row| match row {
+            InsightRow::Header(text) => ListItem::new(Span::styled(
+                text.as_str(),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )),
+            InsightRow::Symbol { label, loc, count, max, .. } => ListItem::new(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(bar_cells(*count, *max, 12), Style::default().fg(Color::Cyan)),
+                Span::styled(format!(" {:>4}  ", count), Style::default().fg(Color::DarkGray)),
+                Span::raw(label.clone()),
+                Span::styled(format!("   {}", loc), Style::default().fg(Color::DarkGray)),
+            ])),
+            InsightRow::File { path, count, max } => ListItem::new(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(bar_cells(*count, *max, 12), Style::default().fg(Color::Blue)),
+                Span::styled(format!(" {:>4}  ", count), Style::default().fg(Color::DarkGray)),
+                Span::raw(path.clone()),
+            ])),
+        })
+        .collect();
+
+    if items.is_empty() {
+        items.push(ListItem::new(Span::styled(
+            "no data — run 'sloptrail index' first",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("INSIGHTS — launchpad  (most referenced · top files)")
+                .border_style(Style::default().fg(Color::Cyan)),
+        )
+        .highlight_style(Style::default().bg(Color::DarkGray).add_modifier(Modifier::BOLD));
+
+    f.render_stateful_widget(list, area, &mut app.insights_list_state);
 }
 
 fn highlight_color(kind: HighlightKind) -> Color {
@@ -547,8 +912,15 @@ fn draw_code_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .take(visible_height)
         .map(|(i, line)| {
             let line_num = i + 1;
-            let is_highlighted = app.code_highlight_line.map(|h| h as usize == line_num).unwrap_or(false);
-            let bg = if is_highlighted { Some(Color::DarkGray) } else { None };
+            let is_cursor = app.active_panel == Panel::Code && app.code_cursor as usize == line_num;
+            let is_def = app.code_highlight_line.map(|h| h as usize == line_num).unwrap_or(false);
+            let bg = if is_cursor {
+                Some(Color::Blue)
+            } else if is_def {
+                Some(Color::DarkGray)
+            } else {
+                None
+            };
 
             let mut spans = vec![
                 Span::styled(format!("{:4} ", line_num), Style::default().fg(Color::DarkGray)),

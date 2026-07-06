@@ -49,6 +49,10 @@ const REFERENCE_QUERY: &str = r#"
   method: (identifier) @call
   !receiver)
 
+; Superclass: `class Dog < Animal` — the class being inherited from
+(class
+  superclass: (superclass (constant) @inherits))
+
 ; Constant references
 (constant) @ref
 "#;

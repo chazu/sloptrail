@@ -20,8 +20,8 @@ const DEFINITION_QUERY: &str = r#"
 (function_definition
   declarator: (function_declarator
     declarator: (qualified_identifier
-      name: (identifier) @name
-      scope: (namespace_identifier) @parent_name))) @definition
+      scope: (namespace_identifier) @parent_name
+      name: (identifier) @name))) @definition
 
 ; Class definitions
 (class_specifier
@@ -37,7 +37,7 @@ const DEFINITION_QUERY: &str = r#"
 
 ; Namespace definitions
 (namespace_definition
-  name: (identifier) @name) @definition
+  name: (namespace_identifier) @name) @definition
 
 ; Template function/class
 (template_declaration
@@ -75,4 +75,12 @@ const REFERENCE_QUERY: &str = r#"
 ; New expressions
 (new_expression
   type: (type_identifier) @call)
+
+; Base classes: `class Dog : public Base` — the base being inherited
+(base_class_clause
+  (type_identifier) @inherits)
+
+; Type references: named types in fields, params, returns, generics, etc.
+; Self-edges (a type's own definition) are dropped during resolution.
+(type_identifier) @type_ref
 "#;

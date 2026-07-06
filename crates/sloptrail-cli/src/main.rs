@@ -9,6 +9,7 @@ use clap_complete::{generate, Shell};
 use notify::{RecursiveMode, Watcher};
 
 use sloptrail_core::indexer::Indexer;
+use sloptrail_core::model::EdgeKind;
 use sloptrail_core::query::QueryEngine;
 
 const DEFAULT_DB: &str = ".sloptrail.db";
@@ -41,7 +42,12 @@ enum Command {
         /// Path to index (defaults to current directory)
         #[arg(default_value = ".")]
         path: String,
+        /// Re-index every file, ignoring unchanged-content hashes
+        #[arg(long)]
+        full: bool,
     },
+    /// Delete the index database
+    Clean,
     /// Fuzzy symbol search
     Find {
         /// Search query
@@ -57,6 +63,9 @@ enum Command {
     Refs {
         /// Symbol name or qualified name
         symbol: String,
+        /// Filter by edge kind (calls, references, type_ref, inherits, implements, imports)
+        #[arg(short = 'k', long)]
+        kind: Option<String>,
     },
     /// Who calls this symbol
     Callers {
@@ -83,6 +92,8 @@ enum Command {
     },
     /// File-level dependency graph
     Deps,
+    /// Index-wide statistics ("code insights")
+    Stats,
     /// Watch for changes and auto re-index
     Watch {
         /// Path to watch (defaults to current directory)
@@ -102,14 +113,16 @@ fn main() {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Command::Index { path } => cmd_index(&cli.db, &path),
+        Command::Index { path, full } => cmd_index(&cli.db, &path, full),
+        Command::Clean => cmd_clean(&cli.db),
         Command::Find { query, kind, limit } => cmd_find(&cli.db, &cli.format, &query, kind.as_deref(), limit),
-        Command::Refs { symbol } => cmd_refs(&cli.db, &cli.format, &symbol),
+        Command::Refs { symbol, kind } => cmd_refs(&cli.db, &cli.format, &symbol, kind.as_deref()),
         Command::Callers { symbol } => cmd_callers(&cli.db, &cli.format, &symbol),
         Command::Callees { symbol } => cmd_callees(&cli.db, &cli.format, &symbol),
         Command::Tree { file } => cmd_tree(&cli.db, &cli.format, &file),
         Command::Context { symbol, depth } => cmd_context(&cli.db, &cli.format, &symbol, depth),
         Command::Deps => cmd_deps(&cli.db, &cli.format),
+        Command::Stats => cmd_stats(&cli.db, &cli.format),
         Command::Watch { path } => cmd_watch(&cli.db, &path),
         Command::Completions { shell } => {
             generate(shell, &mut Cli::command(), "sloptrail", &mut std::io::stdout());
@@ -127,14 +140,43 @@ fn main() {
     }
 }
 
-fn cmd_index(db: &str, path: &str) -> Result<i32> {
+fn cmd_index(db: &str, path: &str, full: bool) -> Result<i32> {
     let indexer = Indexer::new(db)?;
-    let stats = indexer.index_directory(path)?;
+    let stats = indexer.index_directory_opts(path, full)?;
     eprintln!(
-        "indexed {} files ({} skipped), {} symbols, {} edges",
-        stats.files_indexed, stats.files_skipped, stats.symbols_found, stats.edges_created
+        "indexed {} files ({} skipped, {} pruned), {} symbols, {} edges",
+        stats.files_indexed, stats.files_skipped, stats.files_pruned, stats.symbols_found, stats.edges_created
     );
     Ok(0)
+}
+
+fn cmd_clean(db: &str) -> Result<i32> {
+    // Resolve the same db the query commands would use, so `clean` removes the
+    // active index rather than a stale relative path.
+    let target = if Path::new(db).exists() {
+        Some(std::path::PathBuf::from(db))
+    } else {
+        sloptrail_core::find_db(&std::env::current_dir()?)
+    };
+    match target {
+        Some(path) => {
+            let mut removed = 0;
+            // Remove the db plus its WAL/SHM sidecar files.
+            for suffix in ["", "-wal", "-shm"] {
+                let p = format!("{}{}", path.display(), suffix);
+                if Path::new(&p).exists() {
+                    std::fs::remove_file(&p)?;
+                    removed += 1;
+                }
+            }
+            eprintln!("removed {} ({} files)", path.display(), removed);
+            Ok(0)
+        }
+        None => {
+            eprintln!("no database found to clean");
+            Ok(1)
+        }
+    }
 }
 
 fn cmd_find(db: &str, format: &OutputFormat, query: &str, kind: Option<&str>, limit: u32) -> Result<i32> {
@@ -156,16 +198,26 @@ fn cmd_find(db: &str, format: &OutputFormat, query: &str, kind: Option<&str>, li
     Ok(0)
 }
 
-fn cmd_refs(db: &str, format: &OutputFormat, symbol: &str) -> Result<i32> {
+fn cmd_refs(db: &str, format: &OutputFormat, symbol: &str, kind: Option<&str>) -> Result<i32> {
     let engine = open_engine(db)?;
-    let results = engine.refs(symbol)?;
+    let kind_filter = match kind {
+        Some(k) => match EdgeKind::from_str(k) {
+            Some(ek) => Some(ek),
+            None => {
+                eprintln!("error: unknown edge kind '{}'", k);
+                return Ok(2);
+            }
+        },
+        None => None,
+    };
+    let results = engine.refs(symbol, kind_filter)?;
     if results.is_empty() {
         return Ok(1);
     }
     match format {
         OutputFormat::Compact => {
             for (sym, edge) in &results {
-                println!("{}:{}  {}", edge.file, edge.line, sym.qualified);
+                println!("{:<12} {}:{}  {}", edge.kind.to_string(), edge.file, edge.line, sym.qualified);
             }
         }
         OutputFormat::Json => {
@@ -253,27 +305,34 @@ fn cmd_context(db: &str, format: &OutputFormat, symbol: &str, depth: u32) -> Res
     let neighborhood = engine.context(symbol, depth)?;
     match format {
         OutputFormat::Compact => {
-            if !neighborhood.callers.is_empty() {
-                println!("[callers]");
-                for ce in &neighborhood.callers {
-                    println!("  {:<30} {}:{}", ce.symbol.qualified, ce.edge.file, ce.edge.line);
-                }
-            }
-            if !neighborhood.callees.is_empty() {
-                println!("[callees]");
-                for ce in &neighborhood.callees {
-                    println!("  {:<30} {}:{}", ce.symbol.qualified, ce.edge.file, ce.edge.line);
-                }
-            }
-            if neighborhood.callers.is_empty() && neighborhood.callees.is_empty() {
+            if neighborhood.incoming.is_empty() && neighborhood.outgoing.is_empty() {
                 return Ok(1);
             }
+            // Group edges by relationship kind under an incoming/outgoing header.
+            print_edge_groups("incoming", &neighborhood.incoming);
+            print_edge_groups("outgoing", &neighborhood.outgoing);
         }
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&neighborhood)?);
         }
     }
     Ok(0)
+}
+
+/// Print CallEdges grouped by relationship kind under `[label]` headers.
+fn print_edge_groups(direction: &str, edges: &[sloptrail_core::model::CallEdge]) {
+    use std::collections::BTreeMap;
+    let incoming = direction == "incoming";
+    let mut by_kind: BTreeMap<&str, Vec<&sloptrail_core::model::CallEdge>> = BTreeMap::new();
+    for ce in edges {
+        by_kind.entry(ce.edge.kind.relationship(incoming)).or_default().push(ce);
+    }
+    for (label, group) in by_kind {
+        println!("[{}]", label);
+        for ce in group {
+            println!("  {:<30} {}:{}", ce.symbol.qualified, ce.edge.file, ce.edge.line);
+        }
+    }
 }
 
 fn cmd_deps(db: &str, format: &OutputFormat) -> Result<i32> {
@@ -296,6 +355,89 @@ fn cmd_deps(db: &str, format: &OutputFormat) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn cmd_stats(db: &str, format: &OutputFormat) -> Result<i32> {
+    let engine = open_engine(db)?;
+    let stats = engine.stats(10)?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+            return Ok(0);
+        }
+        OutputFormat::Compact => {}
+    }
+
+    println!("symbols: {}   edges: {}   files: {}", stats.symbols, stats.edges, stats.files);
+
+    print_bar_section("symbols by kind", &stats.symbols_by_kind, false);
+    print_bar_section("edges by kind", &stats.edges_by_kind, false);
+    print_bar_section("languages", &stats.languages, false);
+    print_bar_section("top files (by symbol count)", &stats.top_files, true);
+
+    if !stats.top_referenced.is_empty() {
+        let max = stats.top_referenced.iter().map(|r| r.count).max().unwrap_or(1).max(1);
+        println!("\ntop referenced (fan-in)");
+        for r in &stats.top_referenced {
+            println!(
+                "  {:<22} {} {:>4}  {}:{}",
+                truncate(&r.qualified, 22),
+                bar(r.count, max, 16),
+                r.count,
+                r.file,
+                r.line
+            );
+        }
+    }
+
+    let excluded = engine.excluded_count();
+    if excluded > 0 {
+        let noun = if excluded == 1 { "file" } else { "files" };
+        println!("\n({} {} hidden via .sloptrailignore)", excluded, noun);
+    }
+    Ok(0)
+}
+
+/// Print a labelled group as horizontal bars scaled to the group's max.
+/// `keep_tail` truncates from the left (for paths, keeping the filename).
+fn print_bar_section(title: &str, items: &[sloptrail_core::model::Count], keep_tail: bool) {
+    if items.is_empty() {
+        return;
+    }
+    let max = items.iter().map(|c| c.count).max().unwrap_or(1).max(1);
+    println!("\n{}", title);
+    for c in items {
+        let label = if keep_tail { truncate_tail(&c.label, 30) } else { truncate(&c.label, 22) };
+        let label_w = if keep_tail { 30 } else { 22 };
+        println!("  {:<width$} {} {:>4}", label, bar(c.count, max, 24), c.count, width = label_w);
+    }
+}
+
+/// A proportional bar of Unicode block characters, `width` cells at full scale.
+fn bar(value: u32, max: u32, width: usize) -> String {
+    let filled = ((value as f64 / max as f64) * width as f64).round() as usize;
+    "█".repeat(filled.max(if value > 0 { 1 } else { 0 }))
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+        format!("{}…", cut)
+    }
+}
+
+/// Truncate keeping the tail (e.g. a path's filename), with a leading ellipsis.
+fn truncate_tail(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        s.to_string()
+    } else {
+        let skip = n - (max - 1);
+        let tail: String = s.chars().skip(skip).collect();
+        format!("…{}", tail)
+    }
 }
 
 fn cmd_watch(db: &str, path: &str) -> Result<i32> {
@@ -334,10 +476,10 @@ fn cmd_watch(db: &str, path: &str) -> Result<i32> {
                 let indexer = Indexer::new(db)?;
                 match indexer.index_directory(path) {
                     Ok(stats) => {
-                        if stats.files_indexed > 0 {
+                        if stats.files_indexed > 0 || stats.files_pruned > 0 {
                             eprintln!(
-                                "  updated {} files, {} symbols, {} edges",
-                                stats.files_indexed, stats.symbols_found, stats.edges_created
+                                "  updated {} files ({} pruned), {} symbols, {} edges",
+                                stats.files_indexed, stats.files_pruned, stats.symbols_found, stats.edges_created
                             );
                         }
                     }
