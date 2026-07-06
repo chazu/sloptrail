@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS files (
     hash TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_qualified ON symbols(qualified);
 CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file);
@@ -137,6 +142,29 @@ impl Database {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(paths)
+    }
+
+    /// Number of files currently recorded in the index (0 for a fresh db).
+    pub fn file_count(&self) -> Result<u32> {
+        Ok(self.conn.query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))?)
+    }
+
+    // -- Key/value metadata (e.g. the extractor version stamp) --
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()
+            .context("failed to query meta")
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_file(&self, path: &str, language: &str, mtime: i64, hash: &str) -> Result<()> {

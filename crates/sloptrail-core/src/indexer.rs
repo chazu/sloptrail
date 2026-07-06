@@ -8,6 +8,15 @@ use crate::db::Database;
 use crate::languages::{language_for_extension, ExtractionResult};
 use crate::model::*;
 
+/// Version of the extraction/resolution logic. Incremental indexing skips files whose
+/// *content* is unchanged, so a plain `index` after a binary upgrade would keep stale
+/// data. Bump this on ANY change that alters extraction output — tree-sitter queries,
+/// `resolve_target`/`resolve_symbol`, `kind_rank`, edge emission, the DB schema — and a
+/// re-index will auto-force a full re-extract when the stamp doesn't match.
+pub const EXTRACTOR_VERSION: u32 = 1;
+
+const EXTRACTOR_VERSION_KEY: &str = "extractor_version";
+
 pub struct Indexer {
     db: Database,
 }
@@ -18,6 +27,9 @@ pub struct IndexStats {
     pub files_pruned: u32,
     pub symbols_found: u32,
     pub edges_created: u32,
+    /// True when a stored extractor version differed from the current one and forced a
+    /// full re-extract of an existing index (so the CLI can explain the re-index).
+    pub extractor_upgraded: bool,
 }
 
 impl Indexer {
@@ -40,7 +52,20 @@ impl Indexer {
             files_pruned: 0,
             symbols_found: 0,
             edges_created: 0,
+            extractor_upgraded: false,
         };
+
+        // If the extractor logic changed since this index was built, hash-based skipping
+        // would leave stale data — so force a full re-extract. A missing stamp (old or new
+        // db) counts as a mismatch. Only flag it as an "upgrade" when there was a prior
+        // index to invalidate, so a fresh index stays quiet.
+        let current_version = EXTRACTOR_VERSION.to_string();
+        let stored_version = self.db.get_meta(EXTRACTOR_VERSION_KEY)?;
+        let version_changed = stored_version.as_deref() != Some(current_version.as_str());
+        let effective_full = full || version_changed;
+        if version_changed && !full && self.db.file_count()? > 0 {
+            stats.extractor_upgraded = true;
+        }
 
         // Collect all files to index
         let root_path = Path::new(root).canonicalize().context("failed to resolve root path")?;
@@ -91,7 +116,7 @@ impl Indexer {
 
             let hash = blake3::hash(&source).to_hex().to_string();
 
-            if !full {
+            if !effective_full {
                 if let Ok(Some(existing_hash)) = self.db.get_file_hash(&rel_path) {
                     if existing_hash == hash {
                         stats.files_skipped += 1;
@@ -192,6 +217,10 @@ impl Indexer {
         }
 
         self.db.commit()?;
+
+        // Stamp the index with the extractor version that produced it, so the next run
+        // can detect a logic upgrade.
+        self.db.set_meta(EXTRACTOR_VERSION_KEY, &current_version)?;
 
         Ok(stats)
     }

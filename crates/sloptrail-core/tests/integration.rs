@@ -265,6 +265,42 @@ fn emits_import_edges() {
 }
 
 #[test]
+fn extractor_version_bump_forces_full_reindex() {
+    use sloptrail_core::db::Database;
+
+    let (dir, db) = setup("extractor_version");
+    index(&dir, &db); // first index stamps the current extractor version
+
+    // A plain re-index with the same content skips everything (baseline).
+    {
+        let indexer = Indexer::new(&db).unwrap();
+        let stats = indexer.index_directory(dir.to_str().unwrap()).unwrap();
+        assert_eq!(stats.files_indexed, 0, "unchanged content should skip");
+        assert!(stats.files_skipped > 0);
+        assert!(!stats.extractor_upgraded);
+    }
+
+    // Simulate an older extractor by rolling back the stored stamp.
+    {
+        let d = Database::open(&db).unwrap();
+        d.set_meta("extractor_version", "0").unwrap();
+    }
+
+    // Now a plain (non-full) re-index must re-extract everything and report the upgrade.
+    let indexer = Indexer::new(&db).unwrap();
+    let stats = indexer.index_directory(dir.to_str().unwrap()).unwrap();
+    assert!(stats.files_indexed > 0, "version change must force re-extraction");
+    assert_eq!(stats.files_skipped, 0, "nothing should be skipped after a version bump");
+    assert!(stats.extractor_upgraded, "the extractor upgrade should be reported");
+
+    // The stamp is refreshed, so the following run is quiet again.
+    let indexer = Indexer::new(&db).unwrap();
+    let stats = indexer.index_directory(dir.to_str().unwrap()).unwrap();
+    assert!(!stats.extractor_upgraded);
+    assert_eq!(stats.files_indexed, 0);
+}
+
+#[test]
 fn resolves_callers() {
     let (dir, db) = setup("callers");
     index(&dir, &db);

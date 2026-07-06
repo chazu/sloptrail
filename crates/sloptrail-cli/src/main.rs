@@ -143,6 +143,9 @@ fn main() {
 fn cmd_index(db: &str, path: &str, full: bool) -> Result<i32> {
     let indexer = Indexer::new(db)?;
     let stats = indexer.index_directory_opts(path, full)?;
+    if stats.extractor_upgraded {
+        eprintln!("extractor updated since last index — re-extracting all files");
+    }
     eprintln!(
         "indexed {} files ({} skipped, {} pruned), {} symbols, {} edges",
         stats.files_indexed, stats.files_skipped, stats.files_pruned, stats.symbols_found, stats.edges_created
