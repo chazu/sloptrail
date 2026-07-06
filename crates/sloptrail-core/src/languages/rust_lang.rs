@@ -58,6 +58,20 @@ const DEFINITION_QUERY: &str = r#"
 ; Macros
 (macro_definition
   name: (identifier) @name) @definition
+
+; Imports — the imported leaf name (@kind "use" classifies these as Import).
+; `use a::b::Leaf;`
+(use_declaration
+  "use" @kind
+  argument: (scoped_identifier name: (identifier) @name)) @definition
+; `use a::{X, Y};`
+(use_declaration
+  "use" @kind
+  argument: (scoped_use_list list: (use_list (identifier) @name))) @definition
+; `use a::X as Y;` (the original name, not the alias)
+(use_declaration
+  "use" @kind
+  argument: (use_as_clause path: (scoped_identifier name: (identifier) @name))) @definition
 "#;
 
 const REFERENCE_QUERY: &str = r#"
@@ -96,4 +110,12 @@ const REFERENCE_QUERY: &str = r#"
 ; Type references: any named type used in signatures, fields, generics, etc.
 ; Self-edges (a type's own definition) are dropped during resolution.
 (type_identifier) @type_ref
+
+; Imports: the imported leaf resolves to its cross-file definition.
+(use_declaration
+  argument: (scoped_identifier name: (identifier) @import))
+(use_declaration
+  argument: (scoped_use_list list: (use_list (identifier) @import)))
+(use_declaration
+  argument: (use_as_clause path: (scoped_identifier name: (identifier) @import)))
 "#;

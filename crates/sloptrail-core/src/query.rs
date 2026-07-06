@@ -66,14 +66,19 @@ impl QueryEngine {
             }
             bail!("no symbol found matching '{}'", query);
         }
-        // Prefer exact qualified match, then exact name match, then first
-        if let Some(sym) = symbols.iter().find(|s| s.qualified == query) {
-            return Ok(sym.clone());
+        // Prefer a real definition over an import statement of the same name, so
+        // `refs Foo` resolves to Foo's definition, not a `use`/`import Foo` line.
+        let real: Vec<&Symbol> = symbols.iter().filter(|s| s.kind != SymbolKind::Import).collect();
+        let pool: Vec<&Symbol> = if real.is_empty() { symbols.iter().collect() } else { real };
+
+        // Within the pool, prefer exact qualified match, then exact name match, then first.
+        if let Some(sym) = pool.iter().find(|s| s.qualified == query) {
+            return Ok((*sym).clone());
         }
-        if let Some(sym) = symbols.iter().find(|s| s.name == query) {
-            return Ok(sym.clone());
+        if let Some(sym) = pool.iter().find(|s| s.name == query) {
+            return Ok((*sym).clone());
         }
-        Ok(symbols.into_iter().next().unwrap())
+        Ok(pool[0].clone())
     }
 
     /// Get all references to a symbol (incoming edges of every kind), optionally

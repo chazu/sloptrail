@@ -233,6 +233,38 @@ fn emits_contains_edges() {
 }
 
 #[test]
+fn emits_import_edges() {
+    let (dir, db) = setup("imports");
+    index(&dir, &db);
+    let engine = QueryEngine::open(&db).unwrap();
+
+    // (imported symbol, importing file). refs() with Imports returns the import
+    // statements (Import-kind symbols in the importing file) pointing at the def.
+    let cases = [
+        ("Sprocket", "rs_importer.rs"),
+        ("Widgetizer", "py_importer.py"),
+        ("Doohickey", "ts_importer.ts"),
+        ("Gizmo", "js_importer.js"),
+    ];
+    for (name, importer_file) in cases {
+        let imps = engine.refs(name, Some(EdgeKind::Imports)).unwrap();
+        assert!(
+            imps.iter().any(|(s, _)| s.file.ends_with(importer_file) && s.kind == SymbolKind::Import),
+            "expected {name} to be imported by {importer_file}, got: {:?}",
+            imps.iter().map(|(s, _)| (&s.file, s.kind)).collect::<Vec<_>>()
+        );
+    }
+
+    // A query for an imported name must resolve to the real definition, not the
+    // `import`/`use` line (resolve_symbol deprioritizes Import-kind symbols).
+    let sprocket = engine.find("Sprocket", None, 50).unwrap();
+    assert!(
+        sprocket.iter().any(|s| s.kind == SymbolKind::Struct && s.file.ends_with("rs_provider.rs")),
+        "the real Sprocket struct must still be findable"
+    );
+}
+
+#[test]
 fn resolves_callers() {
     let (dir, db) = setup("callers");
     index(&dir, &db);

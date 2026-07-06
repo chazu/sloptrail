@@ -267,7 +267,13 @@ impl Indexer {
                 })
                 .collect()
         } else {
-            candidates.iter().collect()
+            // Plain calls, references, and imports: any real symbol, but never an
+            // import statement — imports are edge sources, never targets (so an
+            // `import Foo` doesn't shadow the real `Foo` definition it points at).
+            candidates
+                .iter()
+                .filter(|(_, _, kind)| !matches!(kind, SymbolKind::Import))
+                .collect()
         };
 
         if filtered.is_empty() {

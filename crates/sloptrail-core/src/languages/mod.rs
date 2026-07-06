@@ -200,6 +200,7 @@ impl LanguageConfig {
                     "type_ref" => (EdgeKind::TypeRef, false),
                     "inherits" => (EdgeKind::Inherits, false),
                     "implements" => (EdgeKind::Implements, false),
+                    "import" => (EdgeKind::Imports, false),
                     _ => continue,
                 };
                 ref_data.push(RefData {

@@ -34,6 +34,16 @@ const DEFINITION_QUERY: &str = r#"
 (expression_statement
   (assignment
     left: (identifier) @name)) @definition
+
+; Imports — `from mod import Name` (@kind "import" classifies as Import).
+(import_from_statement
+  "import" @kind
+  name: (dotted_name (identifier) @name)) @definition
+; `from mod import Name as Alias` (the original name)
+(import_from_statement
+  "import" @kind
+  name: (aliased_import
+    name: (dotted_name (identifier) @name))) @definition
 "#;
 
 const REFERENCE_QUERY: &str = r#"
@@ -59,4 +69,11 @@ const REFERENCE_QUERY: &str = r#"
 ; Type annotations on params, returns, and variables (annotation-only positions)
 (type
   (identifier) @type_ref)
+
+; Imports: `from mod import Name` resolves to Name's cross-file definition.
+(import_from_statement
+  name: (dotted_name (identifier) @import))
+(import_from_statement
+  name: (aliased_import
+    name: (dotted_name (identifier) @import)))
 "#;

@@ -68,6 +68,17 @@ const DEFINITION_QUERY: &str = r#"
   (variable_declarator
     name: (identifier) @name
     value: (_) @definition))
+
+; Imports — `import { Name } from '...'` (@kind "import" classifies as Import).
+(import_statement
+  "import" @kind
+  (import_clause
+    (named_imports
+      (import_specifier name: (identifier) @name)))) @definition
+; Default import `import Name from '...'`
+(import_statement
+  "import" @kind
+  (import_clause (identifier) @name)) @definition
 "#;
 
 const REFERENCE_QUERY: &str = r#"
@@ -102,4 +113,12 @@ const REFERENCE_QUERY: &str = r#"
 ; Type references: named types in annotations, generics, extends, etc.
 ; Self-edges (a type's own declaration) are dropped during resolution.
 (type_identifier) @type_ref
+
+; Imports: named/default imports resolve to their cross-file definitions.
+(import_statement
+  (import_clause
+    (named_imports
+      (import_specifier name: (identifier) @import))))
+(import_statement
+  (import_clause (identifier) @import))
 "#;

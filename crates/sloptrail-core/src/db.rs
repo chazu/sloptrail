@@ -230,8 +230,11 @@ impl Database {
                 Self::SYMBOL_COLS
             )
         } else {
+            // Exclude import statements from unfiltered search so they don't bury the
+            // real definition; `refs --kind imports` is the way to see import sites.
+            // An explicit `kind='import'` still returns them (the branch above).
             format!(
-                "SELECT {} FROM symbols WHERE id IN (SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH ?1) LIMIT ?2",
+                "SELECT {} FROM symbols WHERE id IN (SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH ?1) AND kind != 'import' LIMIT ?2",
                 Self::SYMBOL_COLS
             )
         };
