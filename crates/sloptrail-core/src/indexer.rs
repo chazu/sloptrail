@@ -143,6 +143,14 @@ impl Indexer {
                 let id = self.db.insert_symbol(sym, parent_id)?;
                 stats.symbols_found += 1;
 
+                // Structural containment: a parent (class/impl/module) contains its
+                // members. Derived directly from the parent link — no query needed.
+                // Always intra-file, so delete_file_data cleans these on re-index.
+                if let Some(pid) = parent_id {
+                    self.db.insert_edge(pid, id, EdgeKind::Contains, file, sym.line)?;
+                    stats.edges_created += 1;
+                }
+
                 symbol_map.entry(sym.name.clone()).or_default().push((file.clone(), id, sym.kind));
                 symbol_map.entry(sym.qualified.clone()).or_default().push((file.clone(), id, sym.kind));
                 parent_map.insert((file.clone(), sym.name.clone()), id);

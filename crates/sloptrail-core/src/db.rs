@@ -505,7 +505,7 @@ impl Database {
 
         let mut stmt = self.conn.prepare(&format!(
             "SELECT s.id, s.qualified, s.file, s.line, s.kind, t.c
-             FROM (SELECT target_id, COUNT(*) c FROM edges WHERE {NOT_EX} GROUP BY target_id ORDER BY c DESC LIMIT {top_n}) t
+             FROM (SELECT target_id, COUNT(*) c FROM edges WHERE {NOT_EX} AND kind != 'contains' GROUP BY target_id ORDER BY c DESC LIMIT {top_n}) t
              JOIN symbols s ON s.id = t.target_id
              WHERE s.file NOT IN (SELECT path FROM excluded)
              ORDER BY t.c DESC",

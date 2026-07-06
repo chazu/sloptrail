@@ -208,6 +208,31 @@ fn emits_reference_edges_for_more_languages() {
 }
 
 #[test]
+fn emits_contains_edges() {
+    let (dir, db) = setup("contains");
+    index(&dir, &db);
+    let engine = QueryEngine::open(&db).unwrap();
+
+    // Zig `Widget::area` is a method contained by the Widget container type.
+    // refs() with Contains returns the *containing* symbol (incoming edge).
+    let containers = engine.refs("area", Some(EdgeKind::Contains)).unwrap();
+    assert!(
+        containers.iter().any(|(s, _)| s.name == "Widget"),
+        "expected Widget to contain area, got: {:?}",
+        containers.iter().map(|(s, _)| (&s.qualified, s.kind)).collect::<Vec<_>>()
+    );
+
+    // Containment must not inflate the "most referenced" fan-in ranking:
+    // a plain contained method should not be ranked purely for being contained.
+    let stats = engine.stats(50).unwrap();
+    let area_rank = stats.top_referenced.iter().find(|r| r.qualified == "Widget::area");
+    assert!(
+        area_rank.is_none(),
+        "contained-only method Widget::area must not appear in fan-in ranking"
+    );
+}
+
+#[test]
 fn resolves_callers() {
     let (dir, db) = setup("callers");
     index(&dir, &db);
