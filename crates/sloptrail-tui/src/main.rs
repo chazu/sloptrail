@@ -1,3 +1,5 @@
+mod graphview;
+
 use std::io;
 use std::path::Path;
 
@@ -11,10 +13,16 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
+    symbols::Marker,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{
+        canvas::{Canvas, Line as CanvasLine},
+        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    },
     Frame, Terminal,
 };
+
+use graphview::Column;
 
 use sloptrail_core::highlight::{self, HighlightKind, HighlightSpan};
 use sloptrail_core::model::*;
@@ -73,6 +81,12 @@ struct App {
     selected_symbol: Option<Symbol>,
     graph_rows: Vec<GraphRow>,
     graph_list_state: ListState,
+    /// Full depth-1 neighborhood for the visual (Canvas) graph view.
+    graph_neigh: Option<GraphNeighborhood>,
+    /// Toggle between the grouped list and the visual node-graph in the Graph panel.
+    graph_visual: bool,
+    /// Selected neighbor in the visual view: index into `incoming ++ outgoing`.
+    graph_visual_sel: usize,
     code_lines: Vec<String>,
     code_highlights: Vec<Vec<HighlightSpan>>,
     code_scroll: u16,
@@ -98,6 +112,9 @@ impl App {
             selected_symbol: None,
             graph_rows: Vec::new(),
             graph_list_state: ListState::default(),
+            graph_neigh: None,
+            graph_visual: false,
+            graph_visual_sel: 0,
             code_lines: Vec::new(),
             code_highlights: Vec::new(),
             code_scroll: 0,
@@ -163,10 +180,15 @@ impl App {
     fn select_symbol(&mut self, sym: Symbol) {
         // Load the full relationship neighborhood (all edge kinds, both directions).
         self.graph_rows.clear();
+        self.graph_visual_sel = 0;
         let mut entry_count = 0;
-        if let Ok(neigh) = self.engine.context(&sym.qualified, 1) {
-            entry_count += self.append_graph_group(&neigh.incoming, true);
-            entry_count += self.append_graph_group(&neigh.outgoing, false);
+        match self.engine.context(&sym.qualified, 1) {
+            Ok(neigh) => {
+                entry_count += self.append_graph_group(&neigh.incoming, true);
+                entry_count += self.append_graph_group(&neigh.outgoing, false);
+                self.graph_neigh = Some(neigh);
+            }
+            Err(_) => self.graph_neigh = None,
         }
         // Select the first navigable entry (skip the leading header, if any).
         let first_entry = self
@@ -285,6 +307,42 @@ impl App {
         };
         if let Some(GraphRow::Entry { symbol, .. }) = self.graph_rows.get(selected) {
             let sym = symbol.clone();
+            if let Some(current) = &self.selected_symbol {
+                self.history.push(current.clone());
+            }
+            self.select_symbol(sym);
+        }
+    }
+
+    /// Number of navigable neighbors in the visual view (incoming + outgoing).
+    fn graph_neighbor_count(&self) -> usize {
+        self.graph_neigh
+            .as_ref()
+            .map(|n| n.incoming.len() + n.outgoing.len())
+            .unwrap_or(0)
+    }
+
+    /// The neighbor symbol at flat index `i` (`incoming` first, then `outgoing`).
+    fn graph_neighbor_symbol(&self, i: usize) -> Option<Symbol> {
+        let neigh = self.graph_neigh.as_ref()?;
+        if i < neigh.incoming.len() {
+            Some(neigh.incoming[i].symbol.clone())
+        } else {
+            neigh.outgoing.get(i - neigh.incoming.len()).map(|ce| ce.symbol.clone())
+        }
+    }
+
+    /// Move the visual-graph selection by `delta`, wrapping over the neighbor list.
+    fn move_graph_visual(&mut self, delta: isize) {
+        let n = self.graph_neighbor_count();
+        if n == 0 {
+            return;
+        }
+        self.graph_visual_sel = (self.graph_visual_sel as isize + delta).rem_euclid(n as isize) as usize;
+    }
+
+    fn navigate_graph_visual(&mut self) {
+        if let Some(sym) = self.graph_neighbor_symbol(self.graph_visual_sel) {
             if let Some(current) = &self.selected_symbol {
                 self.history.push(current.clone());
             }
@@ -559,11 +617,25 @@ fn handle_search_key(app: &mut App, key: KeyCode) {
 }
 
 fn handle_graph_key(app: &mut App, key: KeyCode) {
-    match key {
-        KeyCode::Down | KeyCode::Char('j') => app.move_graph_selection(1),
-        KeyCode::Up | KeyCode::Char('k') => app.move_graph_selection(-1),
-        KeyCode::Enter => app.navigate_to_graph_selection(),
-        _ => {}
+    // `v` flips between the grouped list and the visual node-graph.
+    if key == KeyCode::Char('v') {
+        app.graph_visual = !app.graph_visual;
+        return;
+    }
+    if app.graph_visual {
+        match key {
+            KeyCode::Down | KeyCode::Char('j') => app.move_graph_visual(1),
+            KeyCode::Up | KeyCode::Char('k') => app.move_graph_visual(-1),
+            KeyCode::Enter => app.navigate_graph_visual(),
+            _ => {}
+        }
+    } else {
+        match key {
+            KeyCode::Down | KeyCode::Char('j') => app.move_graph_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => app.move_graph_selection(-1),
+            KeyCode::Enter => app.navigate_to_graph_selection(),
+            _ => {}
+        }
     }
 }
 
@@ -634,7 +706,7 @@ fn draw(f: &mut Frame, app: &mut App) {
     // Status bar: message + context-sensitive key hints for the active panel.
     let hints = match app.active_panel {
         Panel::Search => "[↑↓] pick  [Enter] open  [Esc] clear",
-        Panel::Graph => "[j/k] move  [Enter] follow  [Backspace] back",
+        Panel::Graph => "[j/k] move  [Enter] follow  [v] list/visual  [Backspace] back",
         Panel::Code => "[j/k] cursor  [Enter] jump to symbol  [Tab] panels",
         Panel::Insights => "[j/k] move  [Enter] jump  [Backspace] search",
     };
@@ -755,6 +827,11 @@ fn draw_graph_panel(f: &mut Frame, app: &mut App, area: Rect) {
         None => "GRAPH".to_string(),
     };
 
+    if app.graph_visual {
+        draw_graph_canvas(f, app, area, border_style, title);
+        return;
+    }
+
     let items: Vec<ListItem> = app
         .graph_rows
         .iter()
@@ -776,6 +853,109 @@ fn draw_graph_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_style(Style::default().bg(Color::DarkGray));
 
     f.render_stateful_widget(list, area, &mut app.graph_list_state);
+}
+
+/// Node label color by symbol kind: types warm, callables cyan, the rest muted.
+fn kind_color(kind: SymbolKind) -> Color {
+    match kind {
+        SymbolKind::Struct | SymbolKind::Class | SymbolKind::Enum | SymbolKind::Interface => Color::Yellow,
+        SymbolKind::Trait | SymbolKind::Impl | SymbolKind::TypeAlias => Color::Magenta,
+        SymbolKind::Function | SymbolKind::Method => Color::Cyan,
+        SymbolKind::Module => Color::Green,
+        SymbolKind::Macro => Color::Red,
+        SymbolKind::Field | SymbolKind::Constant | SymbolKind::Variable => Color::Gray,
+        SymbolKind::Import => Color::DarkGray,
+    }
+}
+
+/// A distinct color per relationship kind, shared by edges and the legend.
+fn edge_color(kind: EdgeKind) -> Color {
+    match kind {
+        EdgeKind::Calls => Color::Cyan,
+        EdgeKind::Imports => Color::Blue,
+        EdgeKind::Inherits => Color::Magenta,
+        EdgeKind::Implements => Color::Green,
+        EdgeKind::TypeRef => Color::Yellow,
+        EdgeKind::Contains => Color::DarkGray,
+        EdgeKind::References => Color::Gray,
+    }
+}
+
+/// The visual node-graph: the focused symbol centered, callers to the left and
+/// callees to the right, edges drawn as Braille lines colored by relationship.
+fn draw_graph_canvas(f: &mut Frame, app: &App, area: Rect, border_style: Style, title: String) {
+    use graphview::NodeSpec;
+
+    let neigh = match &app.graph_neigh {
+        Some(n) => n,
+        None => {
+            let hint = Paragraph::new("(no symbol selected — search and press Enter)")
+                .style(Style::default().fg(Color::DarkGray))
+                .block(Block::default().borders(Borders::ALL).title(title).border_style(border_style));
+            f.render_widget(hint, area);
+            return;
+        }
+    };
+
+    // Usable interior in cells (minus the border); Canvas units map ~1:1 to cells.
+    let w = area.width.saturating_sub(2).max(1) as f64;
+    let h = area.height.saturating_sub(2).max(1) as f64;
+
+    let to_specs = |edges: &[CallEdge]| -> Vec<NodeSpec> {
+        edges
+            .iter()
+            .map(|ce| NodeSpec { label: ce.symbol.name.clone(), kind: ce.symbol.kind, edge: ce.edge.kind })
+            .collect()
+    };
+    let incoming = to_specs(&neigh.incoming);
+    let outgoing = to_specs(&neigh.outgoing);
+
+    let layout = graphview::layout(
+        &neigh.center.name,
+        neigh.center.kind,
+        &incoming,
+        &outgoing,
+        w,
+        h,
+        Some(app.graph_visual_sel),
+    );
+
+    let mut full_title = title;
+    if layout.hidden_in > 0 || layout.hidden_out > 0 {
+        full_title.push_str(&format!("  (+{} in, +{} out hidden)", layout.hidden_in, layout.hidden_out));
+    }
+
+    let canvas = Canvas::default()
+        .block(Block::default().borders(Borders::ALL).title(full_title).border_style(border_style))
+        .marker(Marker::Braille)
+        .x_bounds([0.0, w])
+        .y_bounds([0.0, h])
+        .paint(move |ctx| {
+            // Edges first; labels are always printed on top of the Braille grid.
+            for e in &layout.edges {
+                let a = &layout.nodes[e.from];
+                let b = &layout.nodes[e.to];
+                ctx.draw(&CanvasLine::new(a.x, a.y, b.x, b.y, edge_color(e.kind)));
+            }
+            for n in &layout.nodes {
+                let style = if n.selected {
+                    Style::default().bg(Color::Cyan).fg(Color::Black).add_modifier(Modifier::BOLD)
+                } else if n.column == Column::Center {
+                    Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(kind_color(n.kind))
+                };
+                let len = n.label.chars().count() as f64;
+                // Anchor is the node's connection point; grow the label away from center.
+                let px = match n.column {
+                    Column::Left => (n.x - len).max(0.0),
+                    Column::Right => n.x + 1.0,
+                    Column::Center => (n.x - len / 2.0).max(0.0),
+                };
+                ctx.print(px, n.y, Line::from(Span::styled(n.label.clone(), style)));
+            }
+        });
+    f.render_widget(canvas, area);
 }
 
 /// A fixed-width proportional bar: `width` cells, filled with █ and padded with ░.
@@ -943,4 +1123,57 @@ fn draw_code_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .block(Block::default().borders(Borders::ALL).title(title).border_style(border_style));
 
     f.render_widget(code, area);
+}
+
+#[cfg(test)]
+mod render_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use sloptrail_core::indexer::Indexer;
+
+    /// Index a tiny two-function repo (caller -> helper) into a temp db and open an App.
+    /// `tag` keeps each test's temp dir isolated so parallel runs don't collide.
+    fn app_over_fixture(tag: &str) -> App {
+        let dir = std::env::temp_dir().join(format!("sloptrail-tui-render-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "pub fn helper() -> u32 { 1 }\npub fn caller() -> u32 { helper() }\n",
+        )
+        .unwrap();
+        let db = dir.join("idx.db").to_string_lossy().to_string();
+        Indexer::new(&db).unwrap().index_directory(dir.to_str().unwrap()).unwrap();
+        App::new(QueryEngine::open(&db).unwrap())
+    }
+
+    fn buffer_text(app: &App) -> String {
+        let backend = TestBackend::new(60, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| draw_graph_canvas(f, app, f.area(), Style::default(), "GRAPH".to_string()))
+            .unwrap();
+        terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn visual_graph_renders_center_and_neighbor_labels() {
+        let mut app = app_over_fixture("labels");
+        let helper = app.engine.find("helper", None, 5).unwrap().into_iter().next().unwrap();
+        app.select_symbol(helper);
+        app.graph_visual = true;
+
+        // helper is the center; caller is its incoming (left-column) neighbor.
+        let text = buffer_text(&app);
+        assert!(text.contains("helper"), "center label missing; buffer was:\n{text}");
+        assert!(text.contains("caller"), "neighbor label missing; buffer was:\n{text}");
+    }
+
+    #[test]
+    fn visual_graph_handles_no_selection_without_panicking() {
+        let app = app_over_fixture("empty");
+        // No symbol selected -> graph_neigh is None; must render the hint, not panic.
+        let text = buffer_text(&app);
+        assert!(text.contains("no symbol selected"), "expected empty-state hint, got:\n{text}");
+    }
 }
