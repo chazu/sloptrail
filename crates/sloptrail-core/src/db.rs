@@ -251,7 +251,20 @@ impl Database {
     const SYMBOL_COLS: &str = "id, name, qualified, kind, file, line, col, end_line, end_col, language, parent_id";
 
     pub fn find_symbols_fts(&self, query: &str, kind: Option<&str>, limit: u32) -> Result<Vec<Symbol>> {
-        let fts_query = format!("{}*", query.replace('"', ""));
+        // Split on FTS5-significant punctuation (notably `:`, which FTS5 reads as a
+        // `column:term` filter) so a qualified query like `Foo::bar` becomes prefix
+        // tokens `Foo* bar*` (implicit AND) instead of erroring on a missing column.
+        // Underscores are kept, matching the prior single-token behavior for names
+        // like `resolve_symbol`.
+        let tokens: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("{}*", t))
+            .collect();
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let fts_query = tokens.join(" ");
         let sql = if kind.is_some() {
             format!(
                 "SELECT {} FROM symbols WHERE id IN (SELECT rowid FROM symbols_fts WHERE symbols_fts MATCH ?1) AND kind = ?2 LIMIT ?3",
@@ -286,6 +299,29 @@ impl Database {
              WHERE kind NOT IN ('import', 'variable')
                AND file NOT IN (SELECT path FROM excluded)
              ORDER BY file, line LIMIT ?1",
+            Self::SYMBOL_COLS
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let results = stmt
+            .query_map(params![limit], Self::row_to_symbol)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(results)
+    }
+
+    /// Definitions with zero fan-in: no incoming edge of any kind except `contains`
+    /// (which every nested symbol has from its parent). Skips noisy/entry kinds and
+    /// `main`, and honors the excluded-files filter. A heuristic for dead code.
+    pub fn unused_symbols(&self, limit: u32) -> Result<Vec<Symbol>> {
+        let sql = format!(
+            "SELECT {} FROM symbols s
+             WHERE s.kind IN ('function','method','struct','class','enum','interface','trait','type_alias','constant','macro')
+               AND s.name != 'main'
+               AND s.file NOT IN (SELECT path FROM excluded)
+               AND NOT EXISTS (
+                   SELECT 1 FROM edges e WHERE e.target_id = s.id AND e.kind != 'contains'
+               )
+             ORDER BY s.file, s.line
+             LIMIT ?1",
             Self::SYMBOL_COLS
         );
         let mut stmt = self.conn.prepare(&sql)?;

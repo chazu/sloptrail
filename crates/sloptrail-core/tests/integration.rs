@@ -56,6 +56,31 @@ fn indexes_symbols_with_correct_kinds() {
 }
 
 #[test]
+fn fts_search_handles_qualified_names() {
+    // Regression: FTS5 reads `:` as a `column:term` filter, so `find Foo::bar` used
+    // to error with "no such column: Foo". Searching a full qualified name must work.
+    let (dir, db) = setup("fts_qualified");
+    index(&dir, &db);
+    let engine = QueryEngine::open(&db).unwrap();
+
+    let qualified = engine
+        .list(1000)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.qualified.contains("::"))
+        .map(|s| s.qualified)
+        .expect("fixtures should contain at least one `::`-qualified symbol");
+
+    let hits = engine.find(&qualified, None, 50).unwrap();
+    assert!(
+        hits.iter().any(|s| s.qualified == qualified),
+        "qualified FTS search for {:?} returned {:?}",
+        qualified,
+        hits.iter().map(|s| &s.qualified).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn emits_implements_edges() {
     let (dir, db) = setup("implements");
     index(&dir, &db);

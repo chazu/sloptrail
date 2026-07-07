@@ -6,6 +6,7 @@ pub mod languages;
 pub mod highlight;
 pub mod preview;
 pub mod excludes;
+pub mod editor;
 
 use std::path::{Path, PathBuf};
 

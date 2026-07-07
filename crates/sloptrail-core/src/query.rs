@@ -57,12 +57,19 @@ impl QueryEngine {
     /// Resolve a symbol query string to a single symbol.
     /// Accepts "Name" or "Qualified::Name" patterns.
     fn resolve_symbol(&self, query: &str) -> Result<Symbol> {
+        Ok(self.resolve(query)?.chosen)
+    }
+
+    /// Like `resolve_symbol`, but also reports the other same-name definitions that
+    /// were viable candidates. Lets callers (e.g. the CLI) tell the user *which*
+    /// symbol they got when a bare name was ambiguous.
+    pub fn resolve(&self, query: &str) -> Result<Resolution> {
         let symbols = self.db.find_symbol_by_name(query)?;
         if symbols.is_empty() {
             // Try FTS as fallback
             let fts_results = self.db.find_symbols_fts(query, None, 1)?;
             if let Some(sym) = fts_results.into_iter().next() {
-                return Ok(sym);
+                return Ok(Resolution { chosen: sym, alternatives: Vec::new() });
             }
             bail!("no symbol found matching '{}'", query);
         }
@@ -72,13 +79,27 @@ impl QueryEngine {
         let pool: Vec<&Symbol> = if real.is_empty() { symbols.iter().collect() } else { real };
 
         // Within the pool, prefer exact qualified match, then exact name match, then first.
-        if let Some(sym) = pool.iter().find(|s| s.qualified == query) {
-            return Ok((*sym).clone());
-        }
-        if let Some(sym) = pool.iter().find(|s| s.name == query) {
-            return Ok((*sym).clone());
-        }
-        Ok(pool[0].clone())
+        let chosen = if let Some(sym) = pool.iter().find(|s| s.qualified == query) {
+            (*sym).clone()
+        } else if let Some(sym) = pool.iter().find(|s| s.name == query) {
+            (*sym).clone()
+        } else {
+            pool[0].clone()
+        };
+        let alternatives = pool
+            .iter()
+            .filter(|s| s.id != chosen.id)
+            .map(|s| (*s).clone())
+            .collect();
+        Ok(Resolution { chosen, alternatives })
+    }
+
+    /// Definitions with no incoming edges (zero fan-in) — a heuristic list of
+    /// potentially-dead code. `contains` edges are ignored (every method has a
+    /// structural parent), and name+proximity resolution means this can miss uses;
+    /// treat it as a lead, not proof.
+    pub fn unused(&self, limit: u32) -> Result<Vec<Symbol>> {
+        self.db.unused_symbols(limit)
     }
 
     /// Get all references to a symbol (incoming edges of every kind), optionally
@@ -157,4 +178,12 @@ impl QueryEngine {
 enum Direction {
     Incoming,
     Outgoing,
+}
+
+/// The outcome of resolving a symbol query: the chosen symbol plus any other
+/// same-name definitions that were also candidates (empty when unambiguous).
+#[derive(Debug, Clone)]
+pub struct Resolution {
+    pub chosen: Symbol,
+    pub alternatives: Vec<Symbol>,
 }

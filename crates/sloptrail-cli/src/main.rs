@@ -9,13 +9,82 @@ use clap_complete::{generate, Shell};
 use notify::{RecursiveMode, Watcher};
 
 use sloptrail_core::indexer::Indexer;
-use sloptrail_core::model::EdgeKind;
-use sloptrail_core::query::QueryEngine;
+use sloptrail_core::model::{EdgeKind, SymbolKind};
+use sloptrail_core::query::{QueryEngine, Resolution};
 
 const DEFAULT_DB: &str = ".sloptrail.db";
 
+/// Terminal styling helpers. Emit ANSI codes only when stdout is a TTY and
+/// `NO_COLOR` is unset, so piped/redirected output stays plain.
+mod style {
+    use std::io::IsTerminal;
+    use std::sync::OnceLock;
+
+    fn enabled() -> bool {
+        static E: OnceLock<bool> = OnceLock::new();
+        *E.get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
+    }
+
+    fn paint(s: &str, code: &str) -> String {
+        if enabled() {
+            format!("\x1b[{}m{}\x1b[0m", code, s)
+        } else {
+            s.to_string()
+        }
+    }
+
+    pub fn dim(s: &str) -> String {
+        paint(s, "2")
+    }
+    pub fn cyan(s: &str) -> String {
+        paint(s, "36")
+    }
+    pub fn yellow(s: &str) -> String {
+        paint(s, "33")
+    }
+}
+
+/// "1 foo" / "2 foos" — pluralize `word` by `n`, with the -es rule for
+/// sibilant endings (match → matches).
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        return format!("{} {}", n, word);
+    }
+    let suffix = if ["ch", "sh"].iter().any(|e| word.ends_with(e))
+        || word.ends_with('s')
+        || word.ends_with('x')
+        || word.ends_with('z')
+    {
+        "es"
+    } else {
+        "s"
+    };
+    format!("{} {}{}", n, word, suffix)
+}
+
+/// Print, to stderr, which symbol an ambiguous bare-name query resolved to.
+/// Silent when the query was exact or only one definition matched.
+fn echo_resolution(query: &str, res: &Resolution) {
+    if res.chosen.qualified != query && !res.alternatives.is_empty() {
+        let note = format!(
+            "resolved '{}' → {}  {}:{}  (+{} other)",
+            query,
+            res.chosen.qualified,
+            res.chosen.file,
+            res.chosen.line,
+            res.alternatives.len(),
+        );
+        eprintln!("{}", style::dim(&note));
+    }
+}
+
 #[derive(Parser)]
-#[command(name = "sloptrail", about = "Code navigator for humans and agents")]
+#[command(
+    name = "sloptrail",
+    version,
+    about = "Code navigator for humans and agents",
+    after_help = "EXAMPLES:\n  sloptrail index                 index the current directory\n  sloptrail find parse            fuzzy-search symbols named 'parse'\n  sloptrail find parse -k function  ...limited to functions\n  sloptrail refs Foo::bar -k calls  who calls Foo::bar\n  sloptrail edit Foo::bar          open Foo::bar in $EDITOR\n  sloptrail unused                 list definitions with zero references\n  sloptrail tui                    launch the interactive navigator"
+)]
 struct Cli {
     /// Path to the database file
     #[arg(long, default_value = DEFAULT_DB)]
@@ -82,6 +151,17 @@ enum Command {
         /// File path
         file: String,
     },
+    /// Open a symbol in $EDITOR (honors $VISUAL, falls back to vi)
+    Edit {
+        /// Symbol name or qualified name
+        symbol: String,
+    },
+    /// Definitions with zero references (heuristic dead-code list)
+    Unused {
+        /// Max results
+        #[arg(short = 'l', long, default_value = "100")]
+        limit: u32,
+    },
     /// Call graph neighborhood
     Context {
         /// Symbol name or qualified name
@@ -120,6 +200,8 @@ fn main() {
         Command::Callers { symbol } => cmd_callers(&cli.db, &cli.format, &symbol),
         Command::Callees { symbol } => cmd_callees(&cli.db, &cli.format, &symbol),
         Command::Tree { file } => cmd_tree(&cli.db, &cli.format, &file),
+        Command::Edit { symbol } => cmd_edit(&cli.db, &symbol),
+        Command::Unused { limit } => cmd_unused(&cli.db, &cli.format, limit),
         Command::Context { symbol, depth } => cmd_context(&cli.db, &cli.format, &symbol, depth),
         Command::Deps => cmd_deps(&cli.db, &cli.format),
         Command::Stats => cmd_stats(&cli.db, &cli.format),
@@ -183,16 +265,30 @@ fn cmd_clean(db: &str) -> Result<i32> {
 }
 
 fn cmd_find(db: &str, format: &OutputFormat, query: &str, kind: Option<&str>, limit: u32) -> Result<i32> {
+    if let Some(k) = kind {
+        if SymbolKind::from_str(k).is_none() {
+            eprintln!("error: unknown symbol kind '{}'", k);
+            eprintln!("valid kinds: {}", SYMBOL_KINDS.join(", "));
+            return Ok(2);
+        }
+    }
     let engine = open_engine(db)?;
     let results = engine.find(query, kind, limit)?;
     if results.is_empty() {
+        eprintln!("no symbols matching '{}'", query);
         return Ok(1);
     }
     match format {
         OutputFormat::Compact => {
             for sym in &results {
-                println!("{:<30} {:>10}  {}:{}", sym.qualified, sym.kind, sym.file, sym.line);
+                println!(
+                    "{:<30} {}  {}",
+                    sym.qualified,
+                    style::dim(&format!("{:>10}", sym.kind)),
+                    style::cyan(&format!("{}:{}", sym.file, sym.line)),
+                );
             }
+            eprintln!("{}", style::dim(&plural(results.len(), "match")));
         }
         OutputFormat::Json => {
             println!("{}", serde_json::to_string_pretty(&results)?);
@@ -201,6 +297,52 @@ fn cmd_find(db: &str, format: &OutputFormat, query: &str, kind: Option<&str>, li
     Ok(0)
 }
 
+fn cmd_edit(db: &str, symbol: &str) -> Result<i32> {
+    let engine = open_engine(db)?;
+    let res = engine.resolve(symbol)?;
+    echo_resolution(symbol, &res);
+    let sym = res.chosen;
+    let editor = sloptrail_core::editor::editor_program();
+    let (program, args) = sloptrail_core::editor::build_command(&editor, &sym.file, sym.line);
+    let status = process::Command::new(&program)
+        .args(&args)
+        .status()
+        .map_err(|e| anyhow::anyhow!("failed to launch editor '{}': {}", program, e))?;
+    Ok(status.code().unwrap_or(0))
+}
+
+fn cmd_unused(db: &str, format: &OutputFormat, limit: u32) -> Result<i32> {
+    let engine = open_engine(db)?;
+    let results = engine.unused(limit)?;
+    if results.is_empty() {
+        eprintln!("no unused definitions found");
+        return Ok(1);
+    }
+    match format {
+        OutputFormat::Compact => {
+            for sym in &results {
+                println!(
+                    "{:<30} {}  {}",
+                    sym.qualified,
+                    style::dim(&format!("{:>10}", sym.kind)),
+                    style::cyan(&format!("{}:{}", sym.file, sym.line)),
+                );
+            }
+            eprintln!("{}", style::dim(&format!("{} (heuristic)", plural(results.len(), "unused definition"))));
+        }
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&results)?);
+        }
+    }
+    Ok(0)
+}
+
+/// Valid symbol-kind strings, for `find -k` validation messages.
+const SYMBOL_KINDS: &[&str] = &[
+    "function", "method", "struct", "class", "enum", "interface", "trait", "module",
+    "variable", "constant", "field", "type_alias", "macro", "import", "impl",
+];
+
 fn cmd_refs(db: &str, format: &OutputFormat, symbol: &str, kind: Option<&str>) -> Result<i32> {
     let engine = open_engine(db)?;
     let kind_filter = match kind {
@@ -208,20 +350,30 @@ fn cmd_refs(db: &str, format: &OutputFormat, symbol: &str, kind: Option<&str>) -
             Some(ek) => Some(ek),
             None => {
                 eprintln!("error: unknown edge kind '{}'", k);
+                eprintln!("valid kinds: {}", EDGE_KINDS.join(", "));
                 return Ok(2);
             }
         },
         None => None,
     };
-    let results = engine.refs(symbol, kind_filter)?;
+    let res = engine.resolve(symbol)?;
+    echo_resolution(symbol, &res);
+    let results = engine.refs(&res.chosen.qualified, kind_filter)?;
     if results.is_empty() {
+        eprintln!("no references to '{}'", res.chosen.qualified);
         return Ok(1);
     }
     match format {
         OutputFormat::Compact => {
             for (sym, edge) in &results {
-                println!("{:<12} {}:{}  {}", edge.kind.to_string(), edge.file, edge.line, sym.qualified);
+                println!(
+                    "{} {}  {}",
+                    style::yellow(&format!("{:<12}", edge.kind)),
+                    style::cyan(&format!("{}:{}", edge.file, edge.line)),
+                    sym.qualified,
+                );
             }
+            eprintln!("{}", style::dim(&plural(results.len(), "reference")));
         }
         OutputFormat::Json => {
             let json: Vec<_> = results.iter().map(|(s, e)| serde_json::json!({"symbol": s, "edge": e})).collect();
@@ -231,17 +383,26 @@ fn cmd_refs(db: &str, format: &OutputFormat, symbol: &str, kind: Option<&str>) -
     Ok(0)
 }
 
+/// Valid edge-kind strings, for `refs -k` validation messages.
+const EDGE_KINDS: &[&str] = &[
+    "calls", "references", "imports", "contains", "type_ref", "inherits", "implements",
+];
+
 fn cmd_callers(db: &str, format: &OutputFormat, symbol: &str) -> Result<i32> {
     let engine = open_engine(db)?;
-    let results = engine.callers(symbol)?;
+    let res = engine.resolve(symbol)?;
+    echo_resolution(symbol, &res);
+    let results = engine.callers(&res.chosen.qualified)?;
     if results.is_empty() {
+        eprintln!("no callers of '{}'", res.chosen.qualified);
         return Ok(1);
     }
     match format {
         OutputFormat::Compact => {
             for (sym, edge) in &results {
-                println!("{}:{}  {}", edge.file, edge.line, sym.qualified);
+                println!("{}  {}", style::cyan(&format!("{}:{}", edge.file, edge.line)), sym.qualified);
             }
+            eprintln!("{}", style::dim(&plural(results.len(), "caller")));
         }
         OutputFormat::Json => {
             let json: Vec<_> = results.iter().map(|(s, e)| serde_json::json!({"symbol": s, "edge": e})).collect();
@@ -253,15 +414,19 @@ fn cmd_callers(db: &str, format: &OutputFormat, symbol: &str) -> Result<i32> {
 
 fn cmd_callees(db: &str, format: &OutputFormat, symbol: &str) -> Result<i32> {
     let engine = open_engine(db)?;
-    let results = engine.callees(symbol)?;
+    let res = engine.resolve(symbol)?;
+    echo_resolution(symbol, &res);
+    let results = engine.callees(&res.chosen.qualified)?;
     if results.is_empty() {
+        eprintln!("'{}' calls nothing indexed", res.chosen.qualified);
         return Ok(1);
     }
     match format {
         OutputFormat::Compact => {
             for (sym, edge) in &results {
-                println!("{}:{}  {}", edge.file, edge.line, sym.qualified);
+                println!("{}  {}", style::cyan(&format!("{}:{}", edge.file, edge.line)), sym.qualified);
             }
+            eprintln!("{}", style::dim(&plural(results.len(), "callee")));
         }
         OutputFormat::Json => {
             let json: Vec<_> = results.iter().map(|(s, e)| serde_json::json!({"symbol": s, "edge": e})).collect();
@@ -275,6 +440,7 @@ fn cmd_tree(db: &str, format: &OutputFormat, file: &str) -> Result<i32> {
     let engine = open_engine(db)?;
     let results = engine.tree(file)?;
     if results.is_empty() {
+        eprintln!("no symbols in '{}' (is the path indexed?)", file);
         return Ok(1);
     }
     match format {
@@ -305,10 +471,13 @@ fn cmd_tree(db: &str, format: &OutputFormat, file: &str) -> Result<i32> {
 
 fn cmd_context(db: &str, format: &OutputFormat, symbol: &str, depth: u32) -> Result<i32> {
     let engine = open_engine(db)?;
-    let neighborhood = engine.context(symbol, depth)?;
+    let res = engine.resolve(symbol)?;
+    echo_resolution(symbol, &res);
+    let neighborhood = engine.context(&res.chosen.qualified, depth)?;
     match format {
         OutputFormat::Compact => {
             if neighborhood.incoming.is_empty() && neighborhood.outgoing.is_empty() {
+                eprintln!("no relations for '{}'", res.chosen.qualified);
                 return Ok(1);
             }
             // Group edges by relationship kind under an incoming/outgoing header.
@@ -342,6 +511,7 @@ fn cmd_deps(db: &str, format: &OutputFormat) -> Result<i32> {
     let engine = open_engine(db)?;
     let deps = engine.deps()?;
     if deps.is_empty() {
+        eprintln!("no cross-file dependencies");
         return Ok(1);
     }
     match format {

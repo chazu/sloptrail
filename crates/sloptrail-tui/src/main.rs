@@ -97,6 +97,7 @@ struct App {
     should_quit: bool,
     history: Vec<Symbol>,
     show_preview: bool,
+    show_help: bool,
     insights_rows: Vec<InsightRow>,
     insights_list_state: ListState,
 }
@@ -125,6 +126,7 @@ impl App {
             should_quit: false,
             history: Vec::new(),
             show_preview: false,
+            show_help: false,
             insights_rows: Vec::new(),
             insights_list_state: ListState::default(),
         }
@@ -507,6 +509,32 @@ fn main() -> Result<()> {
                 continue;
             }
 
+            // Help overlay intercepts all input while open. `?` opens it outside the
+            // search box (where it's a query char); F1 works everywhere.
+            let toggle_help = key.code == KeyCode::F(1)
+                || (key.code == KeyCode::Char('?') && app.active_panel != Panel::Search);
+            if toggle_help {
+                app.show_help = !app.show_help;
+                continue;
+            }
+            if app.show_help {
+                match key.code {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Esc | KeyCode::Char('q') => app.show_help = false,
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Open the focused symbol in $EDITOR. Excludes Search, where 'o' is typed
+            // into the query; suspends the TUI while the editor runs.
+            if key.code == KeyCode::Char('o') && app.active_panel != Panel::Search {
+                if let Some(sym) = app.focused_symbol() {
+                    edit_in_terminal(&mut terminal, &sym.file, sym.line)?;
+                }
+                continue;
+            }
+
             // Global keys
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 app.should_quit = true;
@@ -568,6 +596,24 @@ fn main() -> Result<()> {
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
 
+    Ok(())
+}
+
+/// Suspend the TUI, open `file` at `line` in $EDITOR, then restore the terminal.
+fn edit_in_terminal(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    file: &str,
+    line: u32,
+) -> Result<()> {
+    let editor = sloptrail_core::editor::editor_program();
+    let (program, args) = sloptrail_core::editor::build_command(&editor, file, line);
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let _ = std::process::Command::new(&program).args(&args).status();
+    enable_raw_mode()?;
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    terminal.clear()?;
     Ok(())
 }
 
@@ -706,15 +752,15 @@ fn draw(f: &mut Frame, app: &mut App) {
     // Status bar: message + context-sensitive key hints for the active panel.
     let hints = match app.active_panel {
         Panel::Search => "[↑↓] pick  [Enter] open  [Esc] clear",
-        Panel::Graph => "[j/k] move  [Enter] follow  [v] list/visual  [Backspace] back",
-        Panel::Code => "[j/k] cursor  [Enter] jump to symbol  [Tab] panels",
-        Panel::Insights => "[j/k] move  [Enter] jump  [Backspace] search",
+        Panel::Graph => "[j/k] move  [Enter] follow  [v] list/visual  [o] edit  [Backspace] back",
+        Panel::Code => "[j/k] cursor  [Enter] jump  [o] edit  [Tab] panels",
+        Panel::Insights => "[j/k] move  [Enter] jump  [o] edit  [Backspace] search",
     };
     let status = Line::from(vec![
         Span::styled(&app.status, Style::default().fg(Color::Gray)),
         Span::raw("   "),
         Span::styled(hints, Style::default().fg(Color::DarkGray)),
-        Span::styled("  [^P] preview", Style::default().fg(Color::DarkGray)),
+        Span::styled("  [?] help", Style::default().fg(Color::DarkGray)),
     ]);
     f.render_widget(Paragraph::new(status), chunks[2]);
 
@@ -722,6 +768,62 @@ fn draw(f: &mut Frame, app: &mut App) {
     if app.show_preview {
         draw_preview_popup(f, app, chunks[1]);
     }
+
+    // Help overlay renders above even the preview.
+    if app.show_help {
+        draw_help_popup(f, chunks[1]);
+    }
+}
+
+/// A centered modal listing every keybinding, grouped by panel.
+fn draw_help_popup(f: &mut Frame, area: Rect) {
+    let head = |s: &str| Line::from(Span::styled(
+        s.to_string(),
+        Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    let key = |k: &str, desc: &str| {
+        Line::from(vec![
+            Span::styled(format!("  {:<14}", k), Style::default().fg(Color::Cyan)),
+            Span::styled(desc.to_string(), Style::default().fg(Color::Gray)),
+        ])
+    };
+
+    let lines = vec![
+        head("Global"),
+        key("Tab / S-Tab", "cycle panels"),
+        key("/", "focus search"),
+        key("Backspace", "navigate back"),
+        key("o", "open in $EDITOR"),
+        key("^P", "toggle preview"),
+        key("? / F1", "toggle this help"),
+        key("q / ^C", "quit"),
+        Line::raw(""),
+        head("Search"),
+        key("type", "filter symbols"),
+        key("↑ / ↓", "select"),
+        key("Enter", "open in graph"),
+        key("Esc", "clear query"),
+        Line::raw(""),
+        head("Graph"),
+        key("j / k", "move selection"),
+        key("Enter", "follow relation"),
+        key("v", "list / visual view"),
+        Line::raw(""),
+        head("Code"),
+        key("j / k", "move cursor"),
+        key("PgUp / PgDn", "page"),
+        key("Enter", "jump to symbol"),
+    ];
+
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let rect = centered_rect(area, 60, height);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" help — Esc to close ");
+    let para = Paragraph::new(lines).block(block);
+    f.render_widget(Clear, rect);
+    f.render_widget(para, rect);
 }
 
 /// A centered rectangle `pct_x`% × up to `max_h` rows within `area`.
@@ -801,9 +903,12 @@ fn draw_search_panel(f: &mut Frame, app: &mut App, area: Rect) {
         .search_results
         .iter()
         .map(|sym| {
+            // Basename:line keeps the location readable inside the narrow search column.
+            let base = sym.file.rsplit('/').next().unwrap_or(&sym.file);
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{:>8} ", sym.kind), Style::default().fg(Color::DarkGray)),
                 Span::raw(&sym.qualified),
+                Span::styled(format!("  {}:{}", base, sym.line), Style::default().fg(Color::DarkGray)),
             ]))
         })
         .collect();
@@ -1167,6 +1272,30 @@ mod render_tests {
         let text = buffer_text(&app);
         assert!(text.contains("helper"), "center label missing; buffer was:\n{text}");
         assert!(text.contains("caller"), "neighbor label missing; buffer was:\n{text}");
+    }
+
+    #[test]
+    fn help_overlay_renders_without_panicking() {
+        let mut app = app_over_fixture("help");
+        app.show_help = true;
+        let backend = TestBackend::new(80, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("help"), "help title missing; buffer was:\n{text}");
+        assert!(text.contains("EDITOR"), "editor binding missing; buffer was:\n{text}");
+    }
+
+    #[test]
+    fn search_results_show_location() {
+        let mut app = app_over_fixture("loc");
+        app.do_search();
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        // a.rs is the fixture file; results should carry a basename:line suffix.
+        assert!(text.contains("a.rs:"), "search result location missing; buffer was:\n{text}");
     }
 
     #[test]
